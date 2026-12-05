@@ -1,5 +1,7 @@
 .DS_Store
 .env
+credentials.sh
+deploy/*.pem
 data
 !examples/charge_master_ingest/data/
 !examples/charge_master_ingest/data/**

@@ -200,6 +200,7 @@ func serveCmd(args []string) {
 			if err := mgr.RestorePersistent(ctx, lookup.FileSegmentStore{Root: *dataDir}); err != nil && ctx.Err() == nil {
 				lookup.LogKV("index_restore_failed", "error", err)
 			}
+			lookup.WarmAllPublishedPartitions(ctx, mgr, *dataDir)
 		}()
 	}
 	listenErr := <-listenResult
@@ -297,6 +298,13 @@ func warmConfiguredIndexes(ctx context.Context, mgr *lookup.MultiIndexManager, c
 				lookup.LogKV("index_restore_failed", "index", info.ID, "error", err)
 			}
 		}
+	}
+
+	if storage == "disk" {
+		// Previously published partitions keep serving while the rebuilds
+		// below stream each source again. Warm them first so queries issued
+		// right after a restart/deploy don't pay cold mmap decodes inline.
+		lookup.WarmAllPublishedPartitions(ctx, mgr, dataDir)
 	}
 
 	// Disk mode uses partition catalogs so a large source is not accumulated in

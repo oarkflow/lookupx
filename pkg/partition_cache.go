@@ -314,7 +314,23 @@ func mappedMetadataBytes(d *persistentDump) int64 {
 	return n
 }
 
+// partitionConfigSignature keys cached serving partitions by the parts of
+// Config that change how a partition is decoded or queried. Build-time and
+// server-policy knobs are cleared first: the BCL's initial_capacity, for
+// example, is present on ManagedIndex.Config but zeroed on Index.cfg, and
+// including it made startup/rebuild warming cache every partition under a
+// key that user queries never looked up — so warming was wasted and the
+// first query paid every cold open anyway.
 func partitionConfigSignature(cfg Config) [32]byte {
+	cfg.InitialCapacity = 0
+	cfg.CollectTook = false
+	cfg.APIKeys = nil
+	cfg.AuditPath = ""
+	cfg.SlowQueryNanos = 0
+	cfg.RateLimitQPS = 0
+	cfg.WALSyncEveryWrite = false
+	cfg.StrictRecovery = false
+	cfg.MaxRequestBytes = 0
 	raw, _ := json.Marshal(cfg)
 	return sha256.Sum256(raw)
 }
