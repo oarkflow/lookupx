@@ -306,3 +306,54 @@ func BenchmarkSearch(b *testing.B) {
 		}
 	})
 }
+
+func BenchmarkGlobalTermTopKScaling(b *testing.B) {
+	for _, docs := range []int{1_000, 10_000, 100_000} {
+		b.Run(strconv.Itoa(docs), func(b *testing.B) {
+			ix, err := New(Config{DisableSource: true, InitialCapacity: docs, Schema: Schema{Fields: map[string]FieldOptions{
+				"body": {Kind: FieldText, Indexed: true, Lowercase: true, TermSearch: true},
+			}}})
+			if err != nil {
+				b.Fatal(err)
+			}
+			for i := 0; i < docs; i++ {
+				body := "engine search"
+				if i%10 == 0 {
+					body = "engine engine fast full text search"
+				}
+				if err := ix.Upsert("doc-"+strconv.Itoa(i), Document{"body": body}); err != nil {
+					b.Fatal(err)
+				}
+			}
+			for _, limit := range []int{10, 100} {
+				b.Run("limit-"+strconv.Itoa(limit), func(b *testing.B) {
+					req := SearchRequest{Query: GlobalTerm{Words: []string{"engine"}}, Limit: limit, WithDocs: true}
+					hits := make([]Hit, 0, limit)
+					b.ReportAllocs()
+					b.ResetTimer()
+					for i := 0; i < b.N; i++ {
+						_, hits = ix.SearchInto(req, hits)
+					}
+				})
+			}
+		})
+	}
+}
+
+func BenchmarkTextStatsRepeatedTokens(b *testing.B) {
+	for _, tokenCount := range []int{8, 16, 32, 64, 256} {
+		b.Run(strconv.Itoa(tokenCount), func(b *testing.B) {
+			ix := &Index{}
+			fi := newFieldIndex(1, FieldOptions{})
+			tokens := make([]string, tokenCount)
+			for i := range tokens {
+				tokens[i] = "term-" + strconv.Itoa(i%16)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				ix.recordTextStatsLocked(fi, 1, tokens)
+			}
+		})
+	}
+}

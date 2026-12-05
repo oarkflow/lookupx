@@ -48,6 +48,58 @@ type globalScoreWorkspace struct {
 	touched []DocID
 }
 
+type scoredDoc struct {
+	id    DocID
+	score float64
+}
+
+func globalRankBetter(a, b scoredDoc) bool {
+	if a.score == b.score {
+		return a.id < b.id
+	}
+	return a.score > b.score
+}
+
+func globalRankWorse(a, b scoredDoc) bool {
+	return globalRankBetter(b, a)
+}
+
+// globalTopKPush maintains a min-heap whose root is the worst retained result.
+func globalTopKPush(heap []scoredDoc, value scoredDoc) []scoredDoc {
+	heap = append(heap, value)
+	child := len(heap) - 1
+	for child > 0 {
+		parent := (child - 1) / 2
+		if !globalRankWorse(heap[child], heap[parent]) {
+			break
+		}
+		heap[child], heap[parent] = heap[parent], heap[child]
+		child = parent
+	}
+	return heap
+}
+
+func globalTopKReplaceWorst(heap []scoredDoc, value scoredDoc) {
+	heap[0] = value
+	parent := 0
+	for {
+		left := parent*2 + 1
+		if left >= len(heap) {
+			return
+		}
+		worst := left
+		right := left + 1
+		if right < len(heap) && globalRankWorse(heap[right], heap[left]) {
+			worst = right
+		}
+		if !globalRankWorse(heap[worst], heap[parent]) {
+			return
+		}
+		heap[parent], heap[worst] = heap[worst], heap[parent]
+		parent = worst
+	}
+}
+
 var globalScorePool = sync.Pool{New: func() any { return &globalScoreWorkspace{} }}
 
 func newFieldIndex(capHint int, opt FieldOptions) *fieldIndex {
@@ -168,6 +220,7 @@ type Index struct {
 	walSeq             uint64
 	mappedRelease      func() error
 	tokens             []string
+	textTermCounts     map[string]uint32
 	scratch            []string
 	valScratch         []string
 }
@@ -659,10 +712,6 @@ func (ix *Index) Search(req SearchRequest) Result {
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
 	if global, ok := globalTermFromQuery(req.Query); ok && len(req.Sort) == 0 && len(req.Facets) == 0 {
-		type scoredDoc struct {
-			id    DocID
-			score float64
-		}
 		ws := globalScorePool.Get().(*globalScoreWorkspace)
 		if cap(ws.scores) < int(ix.nextDocID) {
 			ws.scores = make([]float64, ix.nextDocID)
@@ -678,23 +727,35 @@ func (ix *Index) Search(req SearchRequest) Result {
 				break
 			}
 		}
-		ranked := make([]scoredDoc, 0, bm.Count())
+		if req.Offset < 0 {
+			req.Offset = 0
+		}
+		keep := req.Offset + req.Limit
+		if keep < req.Offset { // Guard integer overflow on unusually large requests.
+			keep = bm.Count()
+		}
+		if keep > bm.Count() {
+			keep = bm.Count()
+		}
+		ranked := make([]scoredDoc, 0, keep)
+		total := 0
 		bm.Each(func(id DocID) bool {
 			if !ix.isDeletedOrExpiredLocked(id) {
+				total++
 				score := ws.scores[id]
 				if score == 0 && (global.Fuzzy || hasPrefixField) {
 					score = 0.1
 				}
-				ranked = append(ranked, scoredDoc{id: id, score: score})
+				candidate := scoredDoc{id: id, score: score}
+				if len(ranked) < keep {
+					ranked = globalTopKPush(ranked, candidate)
+				} else if keep > 0 && globalRankBetter(candidate, ranked[0]) {
+					globalTopKReplaceWorst(ranked, candidate)
+				}
 			}
 			return true
 		})
-		sort.Slice(ranked, func(i, j int) bool {
-			if ranked[i].score == ranked[j].score {
-				return ranked[i].id < ranked[j].id
-			}
-			return ranked[i].score > ranked[j].score
-		})
+		sort.Slice(ranked, func(i, j int) bool { return globalRankBetter(ranked[i], ranked[j]) })
 		from := req.Offset
 		if from > len(ranked) {
 			from = len(ranked)
@@ -716,7 +777,7 @@ func (ix *Index) Search(req SearchRequest) Result {
 			ws.scores[id] = 0
 		}
 		globalScorePool.Put(ws)
-		return Result{Total: len(ranked), Hits: hits, Took: ix.elapsed(start)}
+		return Result{Total: total, Hits: hits, Took: ix.elapsed(start)}
 	}
 	if len(req.Sort) == 0 && len(req.Facets) == 0 {
 		hits := make([]Hit, 0, req.Limit)
@@ -894,13 +955,33 @@ func (ix *Index) recordTextStatsLocked(fi *fieldIndex, id DocID, tokens []string
 	}
 	fi.docLengths[id] += uint32(len(tokens))
 	fi.totalTokens += uint64(len(tokens))
-	for i, term := range tokens {
-		count := uint16(1)
-		for j := 0; j < i; j++ {
-			if tokens[j] == term {
-				count++
+	if len(tokens) <= 32 {
+		for i, term := range tokens {
+			count := uint16(1)
+			for j := 0; j < i; j++ {
+				if tokens[j] == term {
+					count++
+				}
 			}
+			if count <= 1 {
+				continue
+			}
+			byDoc := fi.extraTF[term]
+			if byDoc == nil {
+				byDoc = map[DocID]uint16{}
+				fi.extraTF[term] = byDoc
+			}
+			byDoc[id] = count
 		}
+		return
+	}
+	if ix.textTermCounts == nil {
+		ix.textTermCounts = make(map[string]uint32, len(tokens))
+	}
+	for _, term := range tokens {
+		ix.textTermCounts[term]++
+	}
+	for term, count := range ix.textTermCounts {
 		if count <= 1 {
 			continue
 		}
@@ -909,7 +990,16 @@ func (ix *Index) recordTextStatsLocked(fi *fieldIndex, id DocID, tokens []string
 			byDoc = map[DocID]uint16{}
 			fi.extraTF[term] = byDoc
 		}
-		byDoc[id] = count
+		const maxTF = uint32(^uint16(0))
+		if count > maxTF {
+			count = maxTF
+		}
+		byDoc[id] = uint16(count)
+	}
+	if len(ix.textTermCounts) > 4096 {
+		ix.textTermCounts = nil
+	} else {
+		clear(ix.textTermCounts)
 	}
 }
 
@@ -1604,6 +1694,7 @@ func (ix *Index) existsBitmap(field string) *Bitmap {
 	}
 	return fi.exists
 }
+
 // withSortedNumericRead runs fn with a stable, sorted-by-value snapshot of a
 // numeric column. It takes only the read lock when the per-field cache is
 // already fresh (the common case once an index is warm), and upgrades to the
