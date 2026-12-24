@@ -11,7 +11,7 @@ LUCENE_RESULT ?= $(BENCH_DIR)/lucene-result.json
 ELASTIC_URL ?= http://localhost:9200
 ELASTIC_RESULT ?= $(BENCH_DIR)/elasticsearch-result.json
 
-.PHONY: help test bench run example zip \
+.PHONY: help test bench bench-scale verify-search run example zip \
 	install-macos-tools install-mvn check-java check-mvn \
 	benchdata bench-lookupx bench-lucene bench-elasticsearch bench-compare bench-compare-elasticsearch bench-clean
 
@@ -19,6 +19,8 @@ help:
 	@echo "LookupX targets"
 	@echo "  make test                 Run Go tests"
 	@echo "  make bench                Run Go indexing/search benchmarks"
+	@echo "  make bench-scale          Measure cached serving at 1, 8, 32 and 64 clients"
+	@echo "  make verify-search        Run tests, allocation checks, race detector and vet"
 	@echo "  make install-mvn          Install Maven on macOS via Homebrew when missing"
 	@echo "  make benchdata ROWS=100000 FIELDS=term,group_id,date_key"
 	@echo "  make bench-lookupx        Run LookupX benchmark using shared JSONL data"
@@ -110,7 +112,17 @@ test:
 	go test ./...
 
 bench:
-	go test ./lookup -bench=. -benchmem
+	go test ./pkg -run '^$$' -bench '^BenchmarkIndexing$$' -benchmem -benchtime=1000x
+	go test ./pkg -run '^$$' -bench '^Benchmark(Search|PartitionServing|ConfiguredChargeLookup)$$' -benchmem -benchtime=200ms
+
+SCALE_ROWS ?= 10000,100000,1000000,2000000
+bench-scale:
+	LOOKUPX_SCALE_ROWS='$(SCALE_ROWS)' go test ./pkg -run '^$$' -bench '^BenchmarkPartitionConcurrency$$' -benchmem -benchtime=512x -timeout=10m
+
+verify-search:
+	go test -count=1 ./...
+	go test -race -count=1 ./...
+	go vet ./...
 
 run:
 	go run ./cmd/lookupx

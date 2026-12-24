@@ -7,6 +7,7 @@ import (
 	"strings"
 )
 
+// eval returns a request-owned bitmap. Shared postings may only be borrowed under the index read lock.
 type Query interface{ eval(*Index) *Bitmap }
 
 type MatchAll struct{}
@@ -32,31 +33,17 @@ func (q latestPerGroupQuery) eval(ix *Index) *Bitmap {
 	if dates == nil || exists == nil {
 		return NewBitmap()
 	}
-	groupColumns := make([]string, len(q.GroupBy))
-	groupOptions := make([]FieldOptions, len(q.GroupBy))
-	for i, field := range q.GroupBy {
-		groupColumns[i] = field
-		groupOptions[i] = ix.cfg.Schema.Fields[field]
-		if !ix.hasStringColumn(field) {
-			return NewBitmap()
-		}
-	}
-	groupKey := func(id DocID) string {
-		var b strings.Builder
-		for i, column := range groupColumns {
-			raw, _ := ix.stringValue(column, id)
-			value := normalize(raw, groupOptions[i].Lowercase)
-			fmt.Fprintf(&b, "%d:", len(value))
-			b.WriteString(value)
-		}
-		return b.String()
-	}
+
 	maxByGroup := make(map[string]float64, candidates.Count())
 	candidates.Each(func(id DocID) bool {
 		if id == 0 || id >= ix.nextDocID || !exists.Has(id) || ix.isDeletedOrExpiredLocked(id) {
 			return true
 		}
-		key, date := groupKey(id), dates[id]
+		key, ok := latestGroupKey(ix, q.GroupBy, id)
+		if !ok {
+			return true
+		}
+		date := dates[id]
 		if current, ok := maxByGroup[key]; !ok || date > current {
 			maxByGroup[key] = date
 		}
@@ -67,7 +54,7 @@ func (q latestPerGroupQuery) eval(ix *Index) *Bitmap {
 		if id == 0 || id >= ix.nextDocID || !exists.Has(id) || ix.isDeletedOrExpiredLocked(id) {
 			return true
 		}
-		if maxByGroup[groupKey(id)] == dates[id] {
+		if key, ok := latestGroupKey(ix, q.GroupBy, id); ok && maxByGroup[key] == dates[id] {
 			out.AddUnsafe(id)
 		}
 		return true
@@ -146,8 +133,32 @@ func (q GlobalTerm) eval(ix *Index) *Bitmap {
 			if opt.Kind != FieldText && opt.Kind != FieldKeyword && opt.Kind != FieldBool {
 				continue
 			}
-			perWord = perWord.OrInPlace(ix.termBitmap(field, word))
-			if opt.Prefix {
+			// Union borrowed postings directly while protected by the read lock.
+			ix.mu.RLock()
+			fi := ix.fields[field]
+			missingPrefix := false
+			if fi != nil {
+				t := normalizeSpecialString(field, word, opt.Lowercase)
+				if id := fi.unique[t]; id != 0 {
+					perWord.Add(id)
+				} else if id := fi.termOne[t]; id != 0 {
+					perWord.Add(id)
+				} else if posting := fi.terms[t]; posting != nil {
+					perWord = perWord.OrInPlace(posting)
+				}
+				if opt.Prefix {
+					v := normalize(word, opt.Lowercase)
+					if id := fi.prefixOne[v]; id != 0 {
+						perWord.Add(id)
+					} else if posting := fi.prefix[v]; posting != nil {
+						perWord = perWord.OrInPlace(posting)
+					} else {
+						missingPrefix = opt.Kind == FieldText && v != ""
+					}
+				}
+			}
+			ix.mu.RUnlock()
+			if missingPrefix {
 				perWord = perWord.OrInPlace(ix.prefixBitmap(field, word))
 			}
 			if q.Fuzzy && opt.Fuzzy {
@@ -296,7 +307,7 @@ func evalQueryWithin(ix *Index, q Query, candidates *Bitmap) *Bitmap {
 			return ix.rangeBitmapWithin(v.Field, v.GTE, v.GT, v.LTE, v.LT, candidates)
 		}
 	}
-	return candidates.Clone().AndInPlace(q.eval(ix))
+	return candidates.AndInPlace(q.eval(ix))
 }
 
 type And []Query
@@ -309,7 +320,7 @@ func (q And) eval(ix *Index) *Bitmap {
 	if len(items) > 1 {
 		sort.Slice(items, func(i, j int) bool { return ix.estimateCardinality(items[i]) < ix.estimateCardinality(items[j]) })
 	}
-	r := items[0].eval(ix).Clone()
+	r := items[0].eval(ix)
 	for i := 1; i < len(items); i++ {
 		r = evalQueryWithin(ix, items[i], r)
 		if r.Empty() {
@@ -332,10 +343,7 @@ func (q Or) eval(ix *Index) *Bitmap {
 type Not struct{ Q Query }
 
 func (q Not) eval(ix *Index) *Bitmap {
-	ix.mu.RLock()
-	max := ix.nextDocID
-	ix.mu.RUnlock()
-	return q.Q.eval(ix).Not(max).AndInPlace(MatchAll{}.eval(ix))
+	return MatchAll{}.eval(ix).andNot(q.Q.eval(ix))
 }
 
 type Bool struct {
@@ -355,7 +363,7 @@ func (q Bool) eval(ix *Index) *Bitmap {
 	}
 	for _, f := range required {
 		if r == nil {
-			r = f.eval(ix).Clone()
+			r = f.eval(ix)
 		} else {
 			r = evalQueryWithin(ix, f, r)
 		}
@@ -412,7 +420,7 @@ func (q Bool) eval(ix *Index) *Bitmap {
 		r = MatchAll{}.eval(ix)
 	}
 	for _, n := range q.MustNot {
-		r = r.AndInPlace(Not{Q: n}.eval(ix))
+		r = r.andNot(n.eval(ix))
 		if r.Empty() {
 			break
 		}
@@ -429,6 +437,14 @@ type SearchRequest struct {
 	WithDocs   bool
 	Sort       []SortField
 	Facets     []string
+	Projection []string
+	Profile    bool
+	Cursor     string
+	countOnly  bool
+	signatures *partitionSignatures
+	corpus     *scoreCorpus
+	after      *partitionCursor
+	ordinal    int
 }
 
 func Simple(field, expr string) Query {

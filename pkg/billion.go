@@ -84,6 +84,49 @@ func ListIndexGenerations(ctx context.Context, store PersistentStore, indexID st
 	return gens, nil
 }
 
+// Validate the document domain and the two disjoint representations of each
+// posting. Deleted rows may remain in immutable postings until compaction.
+func (ix *Index) checkPostingsLocked() error {
+	if ix.nextDocID == 0 || uint64(ix.externalIDCount()) != uint64(ix.nextDocID) {
+		return errors.New("invalid external ID column length")
+	}
+	valid := func(b *Bitmap) bool {
+		if b == nil || (len(b.words) > 0 && len(b.sparse) > 0) {
+			return false
+		}
+		var prev DocID
+		ok := true
+		b.Each(func(id DocID) bool { ok = id > prev && id < ix.nextDocID; prev = id; return ok })
+		return ok
+	}
+	if !valid(ix.live) || !valid(ix.deleted) || ix.live.IntersectionCount(ix.deleted) != 0 || ix.live.Count()+ix.deleted.Count() != int(ix.nextDocID)-1 {
+		return errors.New("inconsistent live and deleted document sets")
+	}
+	for name, fi := range ix.fields {
+		if fi == nil || !valid(fi.exists) {
+			return fmt.Errorf("%s: invalid existence bitmap", name)
+		}
+		for _, pair := range []struct {
+			many map[string]*Bitmap
+			one  map[string]DocID
+		}{
+			{fi.terms, fi.termOne}, {fi.prefix, fi.prefixOne}, {fi.suffix, fi.suffixOne}, {fi.ngram, fi.ngramOne}, {fi.phrases, fi.phraseOne}, {nil, fi.unique},
+		} {
+			for k, b := range pair.many {
+				if pair.one[k] != 0 || !valid(b) {
+					return fmt.Errorf("%s: invalid or duplicated posting", name)
+				}
+			}
+			for _, id := range pair.one {
+				if id == 0 || id >= ix.nextDocID || !fi.exists.Has(id) {
+					return fmt.Errorf("%s: invalid singleton posting", name)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // ValidatePersistentIndex loads the current generation and verifies critical invariants.
 func ValidatePersistentIndex(ctx context.Context, store PersistentStore, indexID string, cfg Config) (ValidationReport, error) {
 	started := time.Now()
@@ -95,8 +138,14 @@ func ValidatePersistentIndex(ctx context.Context, store PersistentStore, indexID
 		return rep, err
 	}
 	defer ix.Close()
-	ix.mu.RLock()
 	rep.Stats = ix.Stats()
+	if !ix.hasTTL && uint64(rep.Stats.LiveDocs) != man.Docs {
+		rep.add("error", "doc_count_mismatch", "manifest live document count differs from index")
+	}
+	ix.mu.RLock()
+	if err := ix.checkPostingsLocked(); err != nil {
+		rep.add("error", "invalid_postings", err.Error())
+	}
 	if ix.nextDocID == 0 {
 		rep.add("error", "bad_next_doc_id", "nextDocID is zero")
 	}
@@ -131,6 +180,59 @@ func ValidatePersistentIndex(ctx context.Context, store PersistentStore, indexID
 	}
 	rep.Took = time.Since(started)
 	return rep, nil
+}
+
+// ValidatePartitionDataset bypasses the serving cache to detect on-disk
+// corruption even for a previously warmed generation.
+func ValidatePartitionDataset(ctx context.Context, dataset PartitionDataset, cfg Config) ValidationReport {
+	start := time.Now()
+	report := ValidationReport{OK: true}
+	if !dataset.Complete {
+		report.add("error", "incomplete", "catalog is incomplete")
+	}
+	seen := make(map[string]bool, len(dataset.Generations))
+	for _, man := range dataset.Generations {
+		if err := ctx.Err(); err != nil {
+			report.add("error", "cancelled", err.Error())
+			break
+		}
+		if seen[man.IndexID] {
+			report.add("error", "duplicate_partition", man.IndexID)
+			continue
+		}
+		seen[man.IndexID] = true
+		if err := validatePartitionMetadata(man); err != nil {
+			report.add("error", "invalid_generation", err.Error())
+			continue
+		}
+		root := filepath.Dir(filepath.Dir(man.Path))
+		var part ValidationReport
+		if man.Format == string(LayoutMMapParts) {
+			ix, _, err := openServingPartition(ctx, FileMMapSegmentStore{Root: root}, man, cfg)
+			if err != nil {
+				report.add("error", "load_failed", err.Error())
+				continue
+			}
+			part.Stats = ix.Stats()
+			if !ix.hasTTL && uint64(part.Stats.LiveDocs) != man.Docs {
+				report.add("error", "doc_count_mismatch", man.IndexID)
+			}
+			if err := ix.checkPostingsLocked(); err != nil {
+				report.add("error", "invalid_postings", man.IndexID+": "+err.Error())
+			}
+			_ = ix.Close()
+		} else {
+			part, _ = ValidatePersistentIndex(ctx, FileSegmentStore{Root: root}, man.IndexID, cfg)
+		}
+		for _, issue := range part.Issues {
+			report.add(issue.Severity, issue.Code, man.IndexID+": "+issue.Message)
+		}
+		report.Stats.Docs += part.Stats.Docs
+		report.Stats.LiveDocs += part.Stats.LiveDocs
+		report.Stats.DeletedDocs += part.Stats.DeletedDocs
+	}
+	report.Took = time.Since(start)
+	return report
 }
 
 // RepairPersistentIndex rebuilds derived/frozen structures and writes a new generation.
@@ -321,11 +423,7 @@ func (c *PartitionDataset) Save(path string) error {
 	if err = os.Rename(tmp, path); err != nil {
 		return err
 	}
-	if d, openErr := os.Open(dir); openErr == nil {
-		_ = d.Sync()
-		_ = d.Close()
-	}
-	return nil
+	return syncDir(dir)
 }
 func LoadPartitionDataset(path string) (PartitionDataset, error) {
 	var c PartitionDataset
@@ -391,23 +489,28 @@ func (f FileIncrementalCheckpoint) LoadIncremental(ctx context.Context, name str
 	return all[name], nil
 }
 func (f FileIncrementalCheckpoint) SaveIncremental(ctx context.Context, name string, cp IncrementalCheckpoint) error {
-	all := map[string]IncrementalCheckpoint{}
-	if b, err := os.ReadFile(f.Path); err == nil {
-		_ = json.Unmarshal(b, &all)
-	}
-	all[name] = cp
-	if err := os.MkdirAll(filepath.Dir(f.Path), 0755); err != nil {
+	fileCheckpointMu.Lock()
+	defer fileCheckpointMu.Unlock()
+	if err := ctx.Err(); err != nil {
 		return err
 	}
+	all := map[string]IncrementalCheckpoint{}
+	if b, err := os.ReadFile(f.Path); err == nil {
+		if err = json.Unmarshal(b, &all); err != nil {
+			return err
+		}
+		if all == nil {
+			return errors.New("invalid incremental checkpoint")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	all[name] = cp
 	b, err := json.MarshalIndent(all, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := f.Path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, f.Path)
+	return writeCheckpoint(ctx, f.Path, b)
 }
 
 // IncrementalSQLQuery creates a keyset query based on (updated_at, id). It is a
@@ -462,52 +565,210 @@ type MutationSource interface {
 	OpenMutations(ctx context.Context) (MutationCursor, error)
 }
 
-type MutationStats struct {
-	Seen, Upserted, Deleted, Skipped uint64
-	Took                             time.Duration
+// ResumableMutationSource can seek directly to the first change after a
+// committed sequence. Other mutation sources replay and skip the prefix.
+type ResumableMutationSource interface {
+	MutationSource
+	OpenMutationsAfter(context.Context, uint64) (MutationCursor, error)
 }
 
-func (ix *Index) ApplyMutations(ctx context.Context, src MutationSource, opt BulkOptions) (MutationStats, error) {
-	cur, err := src.OpenMutations(ctx)
+type MutationStats struct {
+	Seen, Upserted, Deleted, Skipped, LastSeq uint64
+	Took                                      time.Duration
+}
+
+// ApplyMutations consumes a single ordered change stream. A checkpoint belongs
+// to this index and must be restored with its corresponding snapshot and WAL.
+// Without a WAL the checkpoint is only valid while this index remains alive.
+func (ix *Index) ApplyMutations(ctx context.Context, src MutationSource, opt BulkOptions) (st MutationStats, err error) {
+	if src == nil || ix.cfg.AppendOnly {
+		return st, errors.New("mutations require a source and a mutable index")
+	}
+	ix.mutationMu.Lock()
+	defer ix.mutationMu.Unlock()
+	started := time.Now()
+	defer func() { st.Took = time.Since(started) }()
+	if err = ctx.Err(); err != nil {
+		return st, err
+	}
+	if opt.Name == "" {
+		opt.Name = "mutations"
+	}
+	if opt.CheckpointEvery <= 0 {
+		opt.CheckpointEvery = max(1, opt.BatchSize)
+		if opt.BatchSize <= 0 {
+			opt.CheckpointEvery = 1000
+		}
+	}
+	if opt.Resume && opt.Checkpoint != nil {
+		if st.LastSeq, err = opt.Checkpoint.Load(ctx, opt.Name); err != nil {
+			return st, err
+		}
+	}
+	if st.LastSeq > 0 {
+		ix.mu.RLock()
+		empty := ix.nextDocID <= 1
+		ix.mu.RUnlock()
+		if empty {
+			return st, errors.New("cannot resume mutations into an empty index without its matching recovery state")
+		}
+	}
+	committed := st.LastSeq
+	var cur MutationCursor
+	if seek, ok := src.(ResumableMutationSource); ok && committed > 0 {
+		cur, err = seek.OpenMutationsAfter(ctx, committed)
+	} else {
+		cur, err = src.OpenMutations(ctx)
+	}
 	if err != nil {
-		return MutationStats{}, err
+		return st, err
 	}
 	defer cur.Close()
-	started := time.Now()
-	var st MutationStats
-	var mr MutationRecord
-	for cur.NextMutation(ctx, &mr) {
-		st.Seen++
-		select {
-		case <-ctx.Done():
-			return st, ctx.Err()
-		default:
+	var pending int
+	checkpoint := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		switch mr.Kind {
-		case MutationDelete:
-			if mr.Record.ID != "" {
-				_ = ix.Delete(mr.Record.ID)
-				st.Deleted++
-			} else {
-				st.Skipped++
+		if pending == 0 || opt.Checkpoint == nil {
+			return nil
+		}
+		if err := ix.Flush(); err != nil {
+			return err
+		}
+		if err := opt.Checkpoint.Save(ctx, opt.Name, st.LastSeq); err != nil {
+			return err
+		}
+		pending = 0
+		return nil
+	}
+	var change MutationRecord
+	var prev uint64
+	for cur.NextMutation(ctx, &change) {
+		if err = ctx.Err(); err != nil {
+			return st, err
+		}
+		st.Seen++
+		rec := &change.Record
+		if opt.Checkpoint != nil {
+			if rec.Seq <= prev {
+				return st, fmt.Errorf("mutation sequence %d must be positive and strictly increasing", rec.Seq)
 			}
-		default:
-			if mr.Record.ID == "" {
+			prev = rec.Seq
+			if rec.Seq <= committed {
 				st.Skipped++
 				continue
 			}
-			if err := ix.indexSourceRecord(&mr.Record); err != nil {
-				if opt.SkipBadRecords {
-					st.Skipped++
-					continue
-				}
+		}
+		var applyErr error
+		switch {
+		case rec.ID == "":
+			applyErr = errors.New("mutation id required")
+		case change.Kind == MutationDelete:
+			if err = ix.Delete(rec.ID); err != nil {
 				return st, err
 			}
-			st.Upserted++
+			st.Deleted++
+		case change.Kind == MutationUpsert:
+			applyErr = ix.indexSourceRecord(rec)
+			if applyErr == nil {
+				st.Upserted++
+			}
+		default:
+			applyErr = errors.New("unknown mutation kind")
+		}
+		if applyErr != nil {
+			var writeErr *walWriteError
+			if !opt.SkipBadRecords || errors.As(applyErr, &writeErr) || errors.Is(applyErr, os.ErrClosed) {
+				return st, applyErr
+			}
+			st.Skipped++
+		}
+		st.LastSeq = rec.Seq
+		pending++
+		if pending >= opt.CheckpointEvery && opt.Checkpoint != nil {
+			if err = checkpoint(); err != nil {
+				return st, err
+			}
 		}
 	}
-	st.Took = time.Since(started)
-	return st, cur.Err()
+	if err = cur.Err(); err != nil {
+		return st, err
+	}
+	return st, checkpoint()
+}
+
+// ChangeSource adapts a sequenced Source (including SQL) with an explicit
+// operation column. The column is consumed here and excluded from the row.
+type ChangeSource struct {
+	Source    Source
+	Operation FieldID
+}
+
+func (s ChangeSource) OpenMutations(ctx context.Context) (MutationCursor, error) {
+	return s.OpenMutationsAfter(ctx, 0)
+}
+func (s ChangeSource) OpenMutationsAfter(ctx context.Context, seq uint64) (MutationCursor, error) {
+	if s.Source == nil || s.Operation == InvalidFieldID {
+		return nil, errors.New("change source and operation field required")
+	}
+	var cur Cursor
+	var err error
+	if seek, ok := s.Source.(ResumableSource); ok && seq > 0 {
+		cur, err = seek.OpenAfter(ctx, seq)
+	} else {
+		cur, err = s.Source.Open(ctx)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &changeCursor{Cursor: cur, operation: s.Operation}, nil
+}
+
+type changeCursor struct {
+	Cursor
+	operation FieldID
+	err       error
+}
+
+func (c *changeCursor) Err() error {
+	if c.err != nil {
+		return c.err
+	}
+	return c.Cursor.Err()
+}
+func (c *changeCursor) NextMutation(ctx context.Context, dst *MutationRecord) bool {
+	if c.err != nil || !c.Next(ctx, &dst.Record) {
+		return false
+	}
+	values := dst.Record.Values
+	pos := -1
+	for i, v := range values {
+		if v.Field != c.operation {
+			continue
+		}
+		if pos >= 0 {
+			c.err = errors.New("duplicate mutation operation")
+			return false
+		}
+		pos = i
+		switch strings.ToLower(strings.TrimSpace(v.String)) {
+		case "upsert", "insert", "update":
+			dst.Kind = MutationUpsert
+		case "delete":
+			dst.Kind = MutationDelete
+		default:
+			c.err = errors.New("invalid mutation operation")
+			return false
+		}
+	}
+	if pos < 0 {
+		c.err = errors.New("missing mutation operation")
+		return false
+	}
+	copy(values[pos:], values[pos+1:])
+	values[len(values)-1] = SourceValue{}
+	dst.Record.Values = values[:len(values)-1]
+	return true
 }
 
 // -----------------------------------------------------------------------------

@@ -47,11 +47,11 @@ var mappedSchema = func() [32]byte {
 
 func nativeLittleEndian() bool { n := uint16(1); return *(*byte)(unsafe.Pointer(&n)) == 1 }
 
-func (ix *Index) encodeMapped(w io.Writer) error {
+func (ix *Index) encodeMappedLocked(w io.Writer) error {
 	if !nativeLittleEndian() {
-		return ix.encodePersistent(w)
+		return ix.encodePersistentLocked(w)
 	}
-	return ix.writePersistentView(func(d *persistentDump) error {
+	return ix.writePersistentViewLocked(func(d *persistentDump) error {
 		bw := bufio.NewWriterSize(w, 256<<10)
 		e := mappedEncoder{w: bw, strings: make(map[string]uint64)}
 		e.write([]byte(mappedMagic))

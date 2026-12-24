@@ -2,6 +2,7 @@ package pkg
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -271,6 +272,23 @@ func TestLegacyCompressedPartitionServing(t *testing.T) {
 	_ = ix.Close()
 	if err != nil {
 		t.Fatal(err)
+	}
+	// The payload was just replaced. Legacy manifests kept its digest
+	// in generation.json only.
+	man.Checksum = ""
+	generation := IndexGeneration{IndexID: man.IndexID, Generation: man.Generation}
+	generation.Checksum, err = ChecksumFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, value := range map[string]any{"manifest.json": man, "generation.json": generation} {
+		data, e := json.Marshal(value)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if e = os.WriteFile(filepath.Join(man.Path, name), data, 0644); e != nil {
+			t.Fatal(e)
+		}
 	}
 	// Missing summaries emulate catalogs published by earlier versions.
 	man.Summary = nil

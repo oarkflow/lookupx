@@ -25,11 +25,12 @@ type partitionCacheKey struct {
 }
 
 type partitionCacheEntry struct {
-	key     partitionCacheKey
-	ix      *Index
-	bytes   int64
-	refs    int
-	element *list.Element
+	key       partitionCacheKey
+	ix        *Index
+	bytes     int64
+	protected bool
+	refs      int
+	element   *list.Element
 }
 type partitionLoad struct {
 	done chan struct{}
@@ -61,19 +62,29 @@ func ConfigurePartitionCache(bytes int64) error {
 	return nil
 }
 func (c *partitionCache) evictLocked(need int64) {
-	for e := c.lru.Back(); e != nil && c.bytes+need > c.maxBytes; {
-		prev := e.Prev()
-		item := e.Value.(*partitionCacheEntry)
-		if item.refs == 0 {
-			delete(c.entries, item.key)
-			c.lru.Remove(e)
-			c.bytes -= item.bytes
-			_ = item.ix.Close()
+	if need > c.maxBytes {
+		return
+	}
+	// Evict single-use entries before partitions that have served repeat reads.
+	for pass := 0; pass < 2 && c.bytes+need > c.maxBytes; pass++ {
+		for e := c.lru.Back(); e != nil && c.bytes+need > c.maxBytes; {
+			prev := e.Prev()
+			item := e.Value.(*partitionCacheEntry)
+			if item.refs == 0 && (!item.protected || pass == 1) {
+				delete(c.entries, item.key)
+				c.lru.Remove(e)
+				c.bytes -= item.bytes
+				_ = item.ix.Close()
+			}
+			e = prev
 		}
-		e = prev
 	}
 }
+
 func (c *partitionCache) acquire(ctx context.Context, store PersistentStore, man PersistentManifest, cfg Config, signature [32]byte) (*Index, func(), error) {
+	return c.acquireTracked(ctx, store, man, cfg, signature, nil)
+}
+func (c *partitionCache) acquireTracked(ctx context.Context, store PersistentStore, man PersistentManifest, cfg Config, signature [32]byte, trace *ProfileEvent) (*Index, func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -85,6 +96,10 @@ func (c *partitionCache) acquire(ctx context.Context, store PersistentStore, man
 		c.mu.Lock()
 		if item := c.entries[key]; item != nil {
 			item.refs++
+			item.protected = true
+			if trace != nil {
+				trace.CacheHits++
+			}
 			c.lru.MoveToFront(item.element)
 			c.hits.Add(1)
 			c.mu.Unlock()
@@ -111,6 +126,9 @@ func (c *partitionCache) acquire(ctx context.Context, store PersistentStore, man
 		break
 	}
 	c.misses.Add(1)
+	if trace != nil {
+		trace.Opens++
+	}
 	var ix *Index
 	var weight int64
 	var err error
@@ -175,6 +193,17 @@ func openServingPartition(ctx context.Context, store PersistentStore, man Persis
 	if err != nil {
 		return nil, 0, err
 	}
+	expected, err := payloadDigest(man)
+	if err == nil && expected != "" {
+		sum := sha256.Sum256(data)
+		if stringHex(sum[:]) != expected {
+			err = fmt.Errorf("partition %s checksum mismatch", man.IndexID)
+		}
+	}
+	if err != nil {
+		_ = release()
+		return nil, 0, err
+	}
 	var dump persistentDump
 	columns := make(map[string]mappedStringColumn)
 	var ids mappedStringColumn
@@ -198,6 +227,18 @@ func openServingPartition(ctx context.Context, store PersistentStore, man Persis
 		_ = ix.Close()
 		_ = release()
 		return nil, 0, err
+	}
+	// Field names used as result map keys must survive unmapping, even if
+	// the caller used the schema embedded in the segment.
+	if cfg.Schema.Fields == nil {
+		for i := range ix.fieldList {
+			ix.fieldList[i].name = strings.Clone(ix.fieldList[i].name)
+		}
+		for _, fields := range [][]string{ix.termSearchFields, ix.globalSearchFields} {
+			for i := range fields {
+				fields[i] = strings.Clone(fields[i])
+			}
+		}
 	}
 	ix.mappedStrings = columns
 	ix.mappedIDs = ids

@@ -138,6 +138,9 @@ func (s *MultiServer) metricsFH(c fh.Ctx) error {
 	cache.mu.Unlock()
 	fmt.Fprintf(&b, "lookupx_partition_cache_hits_total %d\nlookupx_partition_cache_misses_total %d\n", cache.hits.Load(), cache.misses.Load())
 	for _, info := range s.indexListWithCatalogStats() {
+		if ix, ok := s.Manager.Get(info.ID); ok {
+			ix.writeMetrics(&b, info)
+		}
 		fmt.Fprintf(&b, "lookupx_index_live_docs{index=%q} %d\n", info.ID, info.Stats.LiveDocs)
 		fmt.Fprintf(&b, "lookupx_index_terms{index=%q} %d\n", info.ID, info.Stats.Terms)
 		fmt.Fprintf(&b, "lookupx_index_last_reload_ns{index=%q} %d\n", info.ID, info.Latency.LastReloadNS)
@@ -419,7 +422,9 @@ func (s *MultiServer) indexDeleteDocumentFH(c fh.Ctx) error {
 		return err
 	}
 	return s.withIndexFH(c, func(c fh.Ctx, ix *Index, _ string) error {
-		_ = ix.Delete(strings.Clone(c.Param("docid")))
+		if err := ix.Delete(strings.Clone(c.Param("docid"))); err != nil {
+			return fhError(c, 500, err.Error())
+		}
 		return c.JSON(map[string]any{"ok": true})
 	})
 }
@@ -470,10 +475,16 @@ func (s *MultiServer) indexGenerationsFH(c fh.Ctx) error {
 	})
 }
 func (s *MultiServer) indexValidateFH(c fh.Ctx) error {
-	if err := s.requireMemoryStorageFH(c, "validate"); err != nil {
-		return err
-	}
-	return s.withIndexFH(c, func(c fh.Ctx, _ *Index, id string) error {
+	return s.withIndexFH(c, func(c fh.Ctx, ix *Index, id string) error {
+		if s.diskStorageEnabled() {
+			path := filepath.Join(s.persistentStore().Root, cleanIndexID(id), "partitions.json")
+			dataset, err := LoadPartitionDataset(path)
+			if err != nil {
+				return fhError(c, 500, err.Error())
+			}
+			report := ValidatePartitionDataset(c.Context(), dataset, ix.cfg)
+			return c.JSON(report)
+		}
 		report, err := ValidatePersistentIndex(c.Context(), s.persistentStore(), id, Config{})
 		if err != nil && len(report.Issues) == 0 {
 			return fhError(c, 500, err.Error())
@@ -522,16 +533,14 @@ func (s *MultiServer) indexCompactFH(c fh.Ctx) error {
 }
 
 func (s *MultiServer) searchIndexFH(c fh.Ctx, ix *Index, id string) error {
+	defer ix.queryMetrics.observe(c, time.Now())
 	var q WireQuery
 	if err := c.BodyParser(&q); err != nil {
 		return fhError(c, 400, err.Error())
 	}
 	limit := (&Server{Index: ix}).sanitizeLimit(q.Limit)
-	if q.AfterDocID > 0 && len(q.Sort) > 0 {
-		return fhError(c, 400, "after_doc_id pagination cannot be combined with sort")
-	}
-	if q.AfterDocID > 0 && q.Offset > 0 {
-		return fhError(c, 400, "after_doc_id pagination cannot be combined with offset")
+	if err := q.validate(ix, 0); err != nil {
+		return fhError(c, 400, err.Error())
 	}
 	verbose := q.Verbose
 	if raw := c.Query("verbose"); raw != "" {
@@ -541,10 +550,14 @@ func (s *MultiServer) searchIndexFH(c fh.Ctx, ix *Index, id string) error {
 	}
 	withDocs := true
 	if raw := c.Query("with_docs"); raw != "" {
-		withDocs, _ = strconv.ParseBool(raw)
+		parsed, err := strconv.ParseBool(raw)
+		if err != nil {
+			return fhError(c, 400, "invalid with_docs")
+		}
+		withDocs = parsed
 	}
 	started := time.Now()
-	searchReq := SearchRequest{Query: q.ToQuery(), Limit: limit, Offset: q.Offset, AfterDocID: q.AfterDocID, SkipTotal: q.SkipTotal || !verbose, WithDocs: withDocs, Sort: q.Sort, Facets: q.Facets}
+	searchReq := SearchRequest{Projection: q.Projection, Profile: q.Profile, Cursor: q.Cursor, Query: q.ToQuery(), Limit: limit, Offset: q.Offset, AfterDocID: q.AfterDocID, SkipTotal: q.SkipTotal || !verbose, WithDocs: withDocs, Sort: q.Sort, Facets: q.Facets}
 	res, partitioned, err := s.searchPartitionCatalog(c.Context(), ix, id, searchReq)
 	if err != nil {
 		return partitionSearchError(c, err)
@@ -553,23 +566,27 @@ func (s *MultiServer) searchIndexFH(c fh.Ctx, ix *Index, id string) error {
 	if partitioned {
 		hits = res.Hits
 	} else {
+		if q.Cursor != "" {
+			return fhError(c, 400, "cursor requires partition storage")
+		}
 		res, hits = ix.SearchInto(searchReq, nil)
 	}
 	latency := time.Since(started)
 	LogKV("query_search", "index", id, "query", wireQueryShape(q), "limit", limit, "offset", q.Offset, "hits", len(hits), "total", res.Total, "latency", latency)
-	response := hitResponse(hits, res.Total, latency, verbose)
-	if len(res.Facets) > 0 {
-		response["facets"] = res.Facets
-	}
+	response := resultResponse(res, latency, verbose)
 	return c.JSON(response)
 }
 func (s *MultiServer) countIndexFH(c fh.Ctx, ix *Index, id string) error {
+	defer ix.queryMetrics.observe(c, time.Now())
 	var q WireQuery
 	if err := c.BodyParser(&q); err != nil {
 		return fhError(c, 400, err.Error())
 	}
 	started := time.Now()
-	partitionResult, partitioned, err := s.searchPartitionCatalog(c.Context(), ix, id, SearchRequest{Query: q.ToQuery(), Limit: 1})
+	if err := q.validate(ix, 0); err != nil {
+		return fhError(c, 400, err.Error())
+	}
+	partitionResult, partitioned, err := s.searchPartitionCatalog(c.Context(), ix, id, SearchRequest{Query: q.ToQuery(), Limit: 1, countOnly: true})
 	if err != nil {
 		return partitionSearchError(c, err)
 	}
@@ -587,6 +604,7 @@ func (s *MultiServer) lookupIndexFH(c fh.Ctx, ix *Index, id string) error {
 }
 
 func (s *MultiServer) lookupFH(c fh.Ctx, ix *Index, id string) error {
+	defer ix.queryMetrics.observe(c, time.Now())
 	verbose, _ := strconv.ParseBool(c.Query("verbose"))
 	profile, _ := strconv.ParseBool(c.Query("profile"))
 	var before ResourceUsage
@@ -597,13 +615,39 @@ func (s *MultiServer) lookupFH(c fh.Ctx, ix *Index, id string) error {
 	if err != nil {
 		return fhError(c, 400, err.Error())
 	}
-	query, err := ix.CompileDatasourceLookup(rawURL.RawQuery)
+	values, err := url.ParseQuery(rawURL.RawQuery)
 	if err != nil {
 		return fhError(c, 400, err.Error())
 	}
-	limit := ParseIntDefault(c.Query("limit"), 20)
+	query, err := ix.compileLookupValues(values)
+	if err != nil {
+		return fhError(c, 400, err.Error())
+	}
+	withDocs := true
+	if raw := values.Get("with_docs"); raw != "" {
+		if withDocs, err = strconv.ParseBool(raw); err != nil {
+			return fhError(c, 400, "invalid with_docs")
+		}
+	}
+	opts := WireQuery{Cursor: values.Get("cursor")}
+	for _, field := range strings.Split(values.Get("projection"), ",") {
+		if field = strings.TrimSpace(field); field != "" {
+			opts.Projection = append(opts.Projection, field)
+		}
+	}
+	for key, dest := range map[string]*int{"limit": &opts.Limit, "offset": &opts.Offset} {
+		if raw := values.Get(key); raw != "" {
+			if *dest, err = strconv.Atoi(raw); err != nil {
+				return fhError(c, 400, "invalid "+key)
+			}
+		}
+	}
+	if err := opts.validate(ix, 0); err != nil {
+		return fhError(c, 400, err.Error())
+	}
+	limit := (&Server{Index: ix}).sanitizeLimit(opts.Limit)
 	started := time.Now()
-	searchReq := SearchRequest{Query: query, Limit: limit, Offset: ParseIntDefault(c.Query("offset"), 0), WithDocs: true, SkipTotal: !verbose}
+	searchReq := SearchRequest{Query: query, Projection: opts.Projection, Cursor: opts.Cursor, Profile: profile, Limit: limit, Offset: opts.Offset, WithDocs: withDocs, SkipTotal: !verbose}
 	result, partitioned, err := s.searchPartitionCatalog(c.Context(), ix, id, searchReq)
 	if err != nil {
 		return partitionSearchError(c, err)
@@ -612,16 +656,19 @@ func (s *MultiServer) lookupFH(c fh.Ctx, ix *Index, id string) error {
 	if partitioned {
 		hits = result.Hits
 	} else {
+		if opts.Cursor != "" {
+			return fhError(c, 400, "cursor requires partition storage")
+		}
 		result, hits = ix.SearchInto(searchReq, nil)
 	}
 	latency := time.Since(started)
-	fields := make([]string, 0, len(rawURL.Query()))
-	for key := range rawURL.Query() {
+	fields := make([]string, 0, len(values))
+	for key := range values {
 		fields = append(fields, key)
 	}
 	sort.Strings(fields)
 	LogKV("query_lookup", "index", id, "filters", strings.Join(fields, ","), "limit", limit, "hits", len(hits), "total", result.Total, "latency", time.Since(started))
-	response := hitResponse(hits, result.Total, latency, verbose)
+	response := resultResponse(result, latency, verbose)
 	if profile {
 		response["resources"] = usageDelta(before, readResourceUsage())
 	}
@@ -635,10 +682,15 @@ func (s *MultiServer) searchPartitionCatalog(ctx context.Context, ix *Index, id 
 	if s == nil || ix == nil {
 		return Result{}, false, nil
 	}
-	managed, hasManaged := s.Manager.Managed(id)
-	if hasManaged {
-		stats := ix.Stats()
-		if stats.LiveDocs > 0 && (!managed.Reloading || managed.Generation > 1) {
+	s.Manager.mu.RLock()
+	managed := s.Manager.indexes[cleanIndexID(id)]
+	preferMemory := managed != nil && (!managed.Reloading || managed.Generation > 1)
+	s.Manager.mu.RUnlock()
+	if preferMemory {
+		ix.mu.RLock()
+		hasRows := ix.nextDocID > 1
+		ix.mu.RUnlock()
+		if hasRows {
 			return Result{}, false, nil
 		}
 	}
@@ -661,6 +713,7 @@ func (s *MultiServer) searchPartitionCatalog(ctx context.Context, ix *Index, id 
 	if strings.EqualFold(dataset.Generations[0].Format, string(LayoutMMapParts)) {
 		store = FileMMapSegmentStore{Root: root}
 	}
+	req.signatures = ix.servingSignatures()
 	result, err := SearchPartitionedPersistentResult(ctx, store, dataset.Generations, ix.cfg, req, nil)
 	if errors.Is(err, os.ErrNotExist) && ctx.Err() == nil {
 		// A replacement may be published and its old directories cleaned after
@@ -686,7 +739,7 @@ func (s *MultiServer) searchPartitionCatalog(ctx context.Context, ix *Index, id 
 
 func partitionSearchError(c fh.Ctx, err error) error {
 	status := 500
-	if errors.Is(err, ErrPartitionedSearchUnsupported) {
+	if errors.Is(err, ErrInvalidCursor) || errors.Is(err, ErrPartitionedSearchUnsupported) {
 		status = 400
 	}
 	return fhError(c, status, err.Error())
@@ -695,6 +748,9 @@ func partitionSearchError(c fh.Ctx, err error) error {
 // hitResponse keeps the common lookup payload compact: hits are document
 // records directly. Verbose mode adds Hit metadata and aggregate diagnostics.
 func hitResponse(hits []Hit, total int, latency time.Duration, verbose bool) map[string]any {
+	if !verbose && len(hits) > 0 && hits[0].Doc == nil {
+		return map[string]any{"hits": hits}
+	}
 	if verbose {
 		return map[string]any{"hits": hits, "total": total, "latency_ns": latency.Nanoseconds()}
 	}

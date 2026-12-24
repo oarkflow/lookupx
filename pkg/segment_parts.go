@@ -2,6 +2,8 @@ package pkg
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -44,13 +46,28 @@ func (s FileMMapSegmentStore) SaveIndex(ctx context.Context, indexID string, ix 
 	if err != nil {
 		return PersistentManifest{}, err
 	}
-	if err = ix.encodeMapped(f); err == nil {
-		err = f.Sync()
-		if err == nil {
-			err = f.Close()
+	digest := sha256.New()
+	// The preview, pruning metadata and payload must describe the same rows.
+	var summary *PartitionSummary
+	var stats Stats
+	err = func() error {
+		ix.mu.RLock()
+		defer ix.mu.RUnlock()
+		if err := ix.encodeMappedLocked(io.MultiWriter(f, digest)); err != nil {
+			return err
 		}
-	} else {
-		_ = f.Close()
+		if err := ix.writePartitionPreviewLocked(filepath.Join(genDir, "browse.gob"), gen); err != nil {
+			return err
+		}
+		summary = ix.partitionSummaryLocked()
+		stats = Stats{Docs: int(ix.nextDocID - 1), LiveDocs: ix.countLiveLocked(ix.live), DeletedDocs: ix.deleted.Count()}
+		return nil
+	}()
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
 	}
 	if err != nil {
 		return PersistentManifest{}, err
@@ -58,19 +75,18 @@ func (s FileMMapSegmentStore) SaveIndex(ctx context.Context, indexID string, ix 
 	if err = os.Rename(payload+".tmp", payload); err != nil {
 		return PersistentManifest{}, err
 	}
-	if err := ix.writePartitionPreview(filepath.Join(genDir, "browse.gob"), gen); err != nil {
-		return PersistentManifest{}, err
-	}
-	checksum, _ := ChecksumFile(payload)
-	stats := ix.Stats()
+	checksum := hex.EncodeToString(digest.Sum(nil))
 	genMan := IndexGeneration{IndexID: cleanIndexID(indexID), Generation: gen, CreatedAt: time.Now().UTC(), Docs: uint64(stats.Docs), LiveDocs: uint64(stats.LiveDocs), DeletedDocs: uint64(stats.DeletedDocs), Layout: LayoutMMapParts, Path: genDir, Checksum: checksum, Frozen: ix.IsFrozen()}
 	gb, _ := json.MarshalIndent(genMan, "", "  ")
 	if err := writeSyncedFile(filepath.Join(genDir, "generation.json"), gb, 0644); err != nil {
 		return PersistentManifest{}, err
 	}
-	man := PersistentManifest{IndexID: cleanIndexID(indexID), Generation: gen, CreatedAt: genMan.CreatedAt, Docs: uint64(stats.LiveDocs), Path: genDir, Frozen: genMan.Frozen, Format: string(LayoutMMapParts)}
-	man.Summary = ix.partitionSummary()
-	mb, _ := json.MarshalIndent(man, "", "  ")
+	man := PersistentManifest{Checksum: checksum, IndexID: cleanIndexID(indexID), Generation: gen, CreatedAt: genMan.CreatedAt, Docs: uint64(stats.LiveDocs), Path: genDir, Frozen: genMan.Frozen, Format: string(LayoutMMapParts)}
+	man.Summary = summary
+	mb, err := json.MarshalIndent(man, "", "  ")
+	if err != nil {
+		return PersistentManifest{}, err
+	}
 	if err := writeSyncedFile(filepath.Join(genDir, "manifest.json"), mb, 0644); err != nil {
 		return PersistentManifest{}, err
 	}
@@ -80,6 +96,12 @@ func (s FileMMapSegmentStore) SaveIndex(ctx context.Context, indexID string, ix 
 		return PersistentManifest{}, err
 	}
 	if err := syncDir(base); err != nil {
+		return PersistentManifest{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return PersistentManifest{}, err
+	}
+	if err := verifyPayload(man); err != nil {
 		return PersistentManifest{}, err
 	}
 	if err := replaceCurrentPointer(base, genName); err != nil {
@@ -147,6 +169,10 @@ func (s FileMMapSegmentStore) LoadIndex(ctx context.Context, indexID string, cfg
 	if err = json.Unmarshal(mb, &man); err != nil {
 		return nil, man, err
 	}
+	man.Path = genDir
+	if err = verifyPayload(man); err != nil {
+		return nil, man, err
+	}
 	f, err := os.Open(filepath.Join(genDir, "segment.dat"))
 	if err != nil {
 		return nil, man, err
@@ -203,4 +229,45 @@ func (s FileMMapSegmentStore) ListGenerations(ctx context.Context, indexID strin
 		}
 	}
 	return out, nil
+}
+
+// Pre-checksum generations are still readable. Their optional generation
+// metadata is consulted when a catalog predates the checksum field.
+func payloadDigest(man PersistentManifest) (string, error) {
+	if man.Checksum != "" || man.Format != string(LayoutMMapParts) {
+		return man.Checksum, nil
+	}
+	b, err := os.ReadFile(filepath.Join(man.Path, "generation.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	var generation IndexGeneration
+	if err = json.Unmarshal(b, &generation); err != nil {
+		return "", err
+	}
+	if generation.Generation != man.Generation || generation.IndexID != man.IndexID {
+		return "", errors.New("generation metadata mismatch")
+	}
+	return generation.Checksum, nil
+}
+func verifyPayload(man PersistentManifest) error {
+	expected, err := payloadDigest(man)
+	if err != nil || expected == "" {
+		return err
+	}
+	name := "index.gob"
+	if man.Format == string(LayoutMMapParts) {
+		name = "segment.dat"
+	}
+	actual, err := ChecksumFile(filepath.Join(man.Path, name))
+	if err != nil {
+		return err
+	}
+	if actual != expected {
+		return fmt.Errorf("index %s generation %d checksum mismatch", man.IndexID, man.Generation)
+	}
+	return nil
 }

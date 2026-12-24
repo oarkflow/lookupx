@@ -8,14 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"os"
 	"path/filepath"
-	"runtime"
-	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -235,7 +231,11 @@ func BuildPartitionedPersistent(ctx context.Context, src Source, opt Partitioned
 	if err != nil {
 		return PartitionedBuildStats{}, err
 	}
-	closeIndex := func() { _ = ix.Close() }
+	closeIndex := func() {
+		if ix != nil {
+			_ = ix.Close()
+		}
+	}
 	defer closeIndex()
 
 	batch := make([]SourceRecord, 0, opt.Bulk.BatchSize)
@@ -246,6 +246,17 @@ func BuildPartitionedPersistent(ctx context.Context, src Source, opt Partitioned
 	batch = batch[:0]
 	rec := SourceRecord{Values: make([]SourceValue, 0, len(ix.fieldList))}
 	stats := PartitionedBuildStats{IndexID: cleanIndexID(opt.IndexID)}
+	// Initial builds can publish incremental progress. Replacements must
+	// leave an existing complete generation searchable until final publication.
+	if opt.CatalogPath != "" && opt.PublishProgress {
+		current, e := LoadPartitionDataset(opt.CatalogPath)
+		if e != nil && !os.IsNotExist(e) {
+			return stats, e
+		}
+		if current.Complete {
+			opt.PublishProgress = false
+		}
+	}
 	progressPath := opt.ProgressPath
 	if progressPath == "" && opt.CatalogPath != "" {
 		progressPath = opt.CatalogPath + ".progress.json"
@@ -316,6 +327,12 @@ func BuildPartitionedPersistent(ctx context.Context, src Source, opt Partitioned
 		if len(batch) == 0 {
 			return nil
 		}
+		if ix == nil {
+			ix, err = mkIndex()
+			if err != nil {
+				return err
+			}
+		}
 		indexed, skipped, lastSeq, err := ix.indexSourceBatch(batch, opt.Bulk.SkipBadRecords)
 		for i := range batch {
 			partitionBytes = saturatingAdd(partitionBytes, estimateSourceRecordBytes(&batch[i]))
@@ -346,11 +363,11 @@ func BuildPartitionedPersistent(ctx context.Context, src Source, opt Partitioned
 		if !force && partitionRows < opt.RowsPerPartition {
 			return nil
 		}
-		if partitionRows == 0 {
-			return nil
-		}
 		if err := flush(); err != nil {
 			return err
+		}
+		if partitionRows == 0 {
+			return nil
 		}
 		if opt.Freeze {
 			if err := ix.Freeze(); err != nil {
@@ -387,8 +404,8 @@ func BuildPartitionedPersistent(ctx context.Context, src Source, opt Partitioned
 		partitionNo++
 		partitionRows = 0
 		partitionBytes = 0
-		ix, err = mkIndex()
-		return err
+		ix = nil
+		return nil
 	}
 	for cur.Next(ctx, &rec) {
 		if opt.MaxRows > 0 && stats.Seen >= opt.MaxRows {
@@ -447,7 +464,21 @@ func BuildPartitionedPersistent(ctx context.Context, src Source, opt Partitioned
 		return stats, err
 	}
 	stats.Took = time.Since(started)
+	if err := ctx.Err(); err != nil {
+		return stats, err
+	}
 	if opt.CatalogPath != "" {
+		// Preserve the previous complete build for rollback. Never back up an
+		// incomplete first-build catalog.
+		old, readErr := LoadPartitionDataset(opt.CatalogPath)
+		if readErr != nil && !os.IsNotExist(readErr) {
+			return stats, readErr
+		}
+		if old.Complete && old.BuildID != stats.BuildID {
+			if err := old.Save(opt.CatalogPath + ".previous"); err != nil {
+				return stats, err
+			}
+		}
 		dataset := PartitionDataset{Root: opt.DatasetRoot, BuildID: stats.BuildID, Complete: true, Fingerprint: fingerprint, LastSeq: stats.LastSeq, Seen: stats.Seen, Indexed: stats.Indexed, Skipped: stats.Skipped, Generations: append([]PersistentManifest(nil), stats.Manifests...)}
 		if err := dataset.Save(opt.CatalogPath); err != nil {
 			return stats, fmt.Errorf("publish partition catalog: %w", err)
@@ -461,10 +492,16 @@ func BuildPartitionedPersistent(ctx context.Context, src Source, opt Partitioned
 	return stats, nil
 }
 
-// validateSavedPartition performs a metadata-only check before resuming. It
+// validateSavedPartition verifies metadata and available payload checksums. It
 // verifies that the catalog still points at the saved generation and that the
 // generation's payload is present, without decoding the full partition.
 func validateSavedPartition(man PersistentManifest) error {
+	if err := validatePartitionMetadata(man); err != nil {
+		return err
+	}
+	return verifyPayload(man)
+}
+func validatePartitionMetadata(man PersistentManifest) error {
 	if man.IndexID == "" || man.Generation == 0 || man.Path == "" {
 		return errors.New("saved partition manifest is incomplete")
 	}
@@ -488,7 +525,7 @@ func validateSavedPartition(man PersistentManifest) error {
 	if err := json.Unmarshal(manifestBytes, &persisted); err != nil {
 		return fmt.Errorf("decode saved partition %q manifest: %w", man.IndexID, err)
 	}
-	if persisted.IndexID != man.IndexID || persisted.Generation != man.Generation || persisted.Docs != man.Docs {
+	if persisted.IndexID != man.IndexID || persisted.Generation != man.Generation || persisted.Docs != man.Docs || man.Checksum != "" && persisted.Checksum != man.Checksum {
 		return fmt.Errorf("saved partition %q manifest does not match its checkpoint", man.IndexID)
 	}
 	dataPath := "index.gob"
@@ -549,171 +586,4 @@ var partitionSearchSlots = make(chan struct{}, 2)
 func SearchPartitionedPersistent(ctx context.Context, store PersistentStore, manifests []PersistentManifest, cfg Config, req SearchRequest, dst []Hit) ([]Hit, error) {
 	result, err := SearchPartitionedPersistentResult(ctx, store, manifests, cfg, req, dst)
 	return result.Hits, err
-}
-
-// SearchPartitionedPersistentResult prunes impossible partitions, leases mapped
-// or legacy indexes through a bounded cache, and merges local candidates by score. BM25 scores
-// calculated against separate partition corpora are not globally calibrated.
-// Broad queries still visit every possible partition; the function never returns
-// early merely because one partition fills the requested page.
-func SearchPartitionedPersistentResult(ctx context.Context, store PersistentStore, manifests []PersistentManifest, cfg Config, req SearchRequest, dst []Hit) (Result, error) {
-	started := time.Now()
-	if store == nil {
-		return Result{}, errors.New("persistent store required")
-	}
-	if len(req.Sort) > 0 {
-		return Result{}, fmt.Errorf("%w: field sorting", ErrPartitionedSearchUnsupported)
-	}
-	if len(req.Facets) > 0 {
-		return Result{}, fmt.Errorf("%w: facets", ErrPartitionedSearchUnsupported)
-	}
-	if req.AfterDocID > 0 {
-		return Result{}, fmt.Errorf("%w: after_doc_id pagination", ErrPartitionedSearchUnsupported)
-	}
-	limit := req.Limit
-	if limit <= 0 {
-		limit = 20
-	}
-	if req.Offset < 0 || limit > math.MaxInt-req.Offset {
-		return Result{}, errors.New("invalid partitioned search limit or offset")
-	}
-	req.Limit = limit
-	signature := partitionConfigSignature(cfg)
-	if unfilteredPartitionQuery(req.Query) {
-		return browsePartitionedPersistent(ctx, store, manifests, cfg, req, dst, signature)
-	}
-	schema := summarySchema(cfg)
-	candidates := make([]PersistentManifest, 0, len(manifests))
-	for _, man := range manifests {
-		if man.Summary == nil || man.Summary.Schema != schema || man.Summary.match(req.Query, cfg) {
-			candidates = append(candidates, man)
-		}
-	}
-	manifests = candidates
-	if rule, ok := req.Query.(latestPerGroupQuery); ok {
-		query, err := preparePartitionLatest(ctx, store, manifests, cfg, rule, signature)
-		if err != nil {
-			return Result{}, err
-		}
-		req.Query = query
-	}
-	pageSize := limit + req.Offset
-	dst = dst[:0]
-	total := 0
-	workers := runtime.GOMAXPROCS(0)
-	if workers < 1 {
-		workers = 1
-	}
-	if workers > cap(partitionSearchSlots) {
-		workers = cap(partitionSearchSlots)
-	}
-	if workers > len(manifests) {
-		workers = len(manifests)
-	}
-	if workers == 0 {
-		workers = 1
-	}
-	type partitionResult struct {
-		hits  []Hit
-		total int
-		err   error
-	}
-	workCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	jobs := make(chan PersistentManifest)
-	results := make(chan partitionResult, workers)
-	var wg sync.WaitGroup
-	localReq := req
-	localReq.Limit = pageSize
-	localReq.Offset = 0
-	localReq.AfterDocID = 0
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for man := range jobs {
-				select {
-				case partitionSearchSlots <- struct{}{}:
-				case <-workCtx.Done():
-					return
-				}
-				ix, release, err := servingPartitions.acquire(workCtx, store, man, cfg, signature)
-				if err != nil {
-					<-partitionSearchSlots
-					results <- partitionResult{err: err}
-					cancel()
-					continue
-				}
-				local := make([]Hit, 0, pageSize)
-				localResult, local := ix.SearchInto(localReq, local)
-				detachPartitionHits(local)
-				release()
-				<-partitionSearchSlots
-
-				results <- partitionResult{hits: local, total: localResult.Total}
-			}
-		}()
-	}
-	go func() {
-		defer close(jobs)
-		for _, man := range manifests {
-			select {
-			case jobs <- man:
-			case <-workCtx.Done():
-				return
-			}
-		}
-	}()
-	go func() {
-		wg.Wait()
-		close(results)
-	}()
-	var searchErr error
-	for part := range results {
-		if part.err != nil {
-			if searchErr == nil {
-				searchErr = part.err
-			}
-			continue
-		}
-		if !req.SkipTotal {
-			if part.total > math.MaxInt-total {
-				searchErr = errors.New("partitioned search total exceeds platform integer range")
-				cancel()
-				continue
-			}
-			total += part.total
-		}
-		dst = append(dst, part.hits...)
-		sort.SliceStable(dst, func(i, j int) bool {
-			if dst[i].Score != dst[j].Score {
-				return dst[i].Score > dst[j].Score
-			}
-			if dst[i].ID != dst[j].ID {
-				return dst[i].ID < dst[j].ID
-			}
-			return dst[i].DocID < dst[j].DocID
-		})
-		if len(dst) > pageSize {
-			dst = dst[:pageSize]
-		}
-	}
-	if searchErr != nil {
-		return Result{Hits: dst, Total: total, Took: time.Since(started).Nanoseconds()}, searchErr
-	}
-	if err := ctx.Err(); err != nil {
-		return Result{Hits: dst, Total: total, Took: time.Since(started).Nanoseconds()}, err
-	}
-	if req.Offset >= len(dst) {
-		dst = dst[:0]
-	} else if req.Offset > 0 {
-		dst = dst[req.Offset:]
-	}
-	if len(dst) > limit {
-		dst = dst[:limit]
-	}
-	if req.SkipTotal {
-		total = 0
-	}
-	return Result{Hits: dst, Total: total, Took: time.Since(started).Nanoseconds()}, nil
 }

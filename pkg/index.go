@@ -2,6 +2,7 @@ package pkg
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,7 +29,7 @@ type fieldIndex struct {
 	phrases                                 map[string]*Bitmap
 	phraseOne                               map[string]DocID
 	unique                                  map[string]DocID
-	fuzzyTerms                              map[byte][]string
+	fuzzyTerms                              map[int][]string
 	termKeys                                []string
 	termKeysDirty                           bool
 	patternCache                            map[string]*Bitmap
@@ -44,8 +45,10 @@ type fieldIndex struct {
 }
 
 type globalScoreWorkspace struct {
+	sparse  map[DocID]float64
 	scores  []float64
 	touched []DocID
+	ranked  []scoredDoc
 }
 
 type scoredDoc struct {
@@ -128,7 +131,7 @@ func newFieldIndex(capHint int, opt FieldOptions) *fieldIndex {
 		terms: make(map[string]*Bitmap, termCap), prefix: make(map[string]*Bitmap, prefixCap), suffix: make(map[string]*Bitmap, suffixCap), ngram: make(map[string]*Bitmap, ngramCap),
 		termOne: make(map[string]DocID, termCap), prefixOne: make(map[string]DocID, prefixCap), suffixOne: make(map[string]DocID, suffixCap), ngramOne: make(map[string]DocID, ngramCap),
 		positions: map[string]map[DocID][]uint32{}, phrases: map[string]*Bitmap{}, phraseOne: map[string]DocID{},
-		unique: make(map[string]DocID, uniqueCap), fuzzyTerms: map[byte][]string{}, exists: NewBitmapCap(DocID(capHint + 1)), capHint: DocID(capHint + 1), extraTF: map[string]map[DocID]uint16{},
+		unique: make(map[string]DocID, uniqueCap), fuzzyTerms: map[int][]string{}, exists: NewBitmapCap(DocID(capHint + 1)), capHint: DocID(capHint + 1), extraTF: map[string]map[DocID]uint16{},
 	}
 }
 
@@ -186,43 +189,53 @@ type ipPair struct {
 }
 
 type Index struct {
-	mu                 sync.RWMutex
-	cfg                Config
-	nextDocID          DocID
-	extToDoc           map[string]DocID
-	docToExt           []string
-	docs               []Document
-	deleted            *Bitmap
-	live               *Bitmap
-	expires            map[DocID]int64
-	hasTTL             bool
-	hasDeletes         bool
-	fields             map[string]*fieldIndex
-	fieldList          []schemaField
-	termSearchFields   []string
-	globalSearchFields []string
-	fieldIDs           map[string]FieldID
-	clock              Clock
-	numeric            map[string]map[DocID]float64
-	numericDense       map[string][]float64
-	numericExists      map[string]*Bitmap
-	numSorted          map[string][]numPair
-	numDirty           map[string]bool
-	strings            map[string][]string
-	mappedStrings      map[string]mappedStringColumn
-	mappedIDs          mappedStringColumn
-	vectors            map[string]map[DocID][]float64
-	anns               map[string]*VectorANN
-	ip4                map[string]map[DocID]uint32
-	ip4Sorted          map[string][]ipPair
-	ip4Dirty           map[string]bool
-	wal                *os.File
-	walSeq             uint64
-	mappedRelease      func() error
-	tokens             []string
-	textTermCounts     map[string]uint32
-	scratch            []string
-	valScratch         []string
+	mu                     sync.RWMutex
+	mutationMu             sync.Mutex
+	queryMetrics           queryMetrics
+	replayed               uint64
+	cfg                    Config
+	nextDocID              DocID
+	extToDoc               map[string]DocID
+	docToExt               []string
+	docs                   []Document
+	deleted                *Bitmap
+	live                   *Bitmap
+	expires                map[DocID]int64
+	hasTTL                 bool
+	hasDeletes             bool
+	fields                 map[string]*fieldIndex
+	fieldList              []schemaField
+	termSearchFields       []string
+	globalSearchFields     []string
+	fieldIDs               map[string]FieldID
+	clock                  Clock
+	numeric                map[string]map[DocID]float64
+	numericDense           map[string][]float64
+	numericExists          map[string]*Bitmap
+	numSorted              map[string][]numPair
+	numDirty               map[string]bool
+	strings                map[string][]string
+	mappedStrings          map[string]mappedStringColumn
+	mappedIDs              mappedStringColumn
+	vectors                map[string]map[DocID][]float64
+	anns                   map[string]*VectorANN
+	ip4                    map[string]map[DocID]uint32
+	ip4Sorted              map[string][]ipPair
+	ip4Dirty               map[string]bool
+	wal                    *os.File
+	walSeq                 uint64
+	pending                SourceRecord
+	pendingErr             error
+	aliasColumns           map[string][]FieldID
+	closed                 bool
+	snapshotMu             sync.Mutex
+	partitionSignatureOnce sync.Once
+	partitionSignatures    partitionSignatures
+	mappedRelease          func() error
+	tokens                 []string
+	textTermCounts         map[string]uint32
+	scratch                []string
+	valScratch             []string
 }
 
 func New(cfg Config) (*Index, error) {
@@ -250,6 +263,20 @@ func New(cfg Config) (*Index, error) {
 	sort.Strings(fieldNames)
 	for _, name := range fieldNames {
 		opt := cfg.Schema.Fields[name]
+		if opt.MinPrefix < 0 || opt.MaxPrefix < 0 || opt.MaxPrefix > 0 && opt.MaxPrefix < opt.MinPrefix || opt.MinGram < 0 || opt.MaxGram < 0 || opt.MaxGram > 0 && opt.MaxGram < opt.MinGram {
+			return nil, fmt.Errorf("field %q has invalid prefix or n-gram bounds", name)
+		}
+		if opt.Analyzer != "" {
+			analyzerMu.RLock()
+			a := analyzers[opt.Analyzer]
+			analyzerMu.RUnlock()
+			if a == nil {
+				return nil, fmt.Errorf("field %q has unknown analyzer %q", name, opt.Analyzer)
+			}
+		}
+		if opt.Unique && opt.Kind != FieldKeyword && opt.Kind != FieldBool {
+			return nil, fmt.Errorf("unique field %q must be keyword or boolean", name)
+		}
 		if opt.Kind == FieldText || opt.Kind == FieldKeyword || opt.Kind == FieldBool {
 			aliasTarget, hasAliasTarget := cfg.Schema.Fields[opt.IndexAlias]
 			deduplicateAlias := opt.IndexAlias != "" && opt.IndexAlias != name && hasAliasTarget &&
@@ -271,7 +298,10 @@ func New(cfg Config) (*Index, error) {
 			if aname == "" {
 				aname = "standard"
 			}
-			if a := analyzers[aname]; a != nil {
+			analyzerMu.RLock()
+			a := analyzers[aname]
+			analyzerMu.RUnlock()
+			if a != nil {
 				analyzeFn = a.Analyze
 			}
 		}
@@ -316,7 +346,7 @@ func New(cfg Config) (*Index, error) {
 			return nil, fmt.Errorf("field %q has invalid index_alias %q", sf.name, sf.opt.IndexAlias)
 		}
 		targetOpts := cfg.Schema.Fields[sf.opt.IndexAlias]
-		if sf.opt.Kind != FieldText || targetOpts.Kind != FieldText || targetOpts.IndexAlias != "" || sf.opt.Analyzer != targetOpts.Analyzer || sf.opt.Lowercase != targetOpts.Lowercase || sf.opt.Fuzzy != targetOpts.Fuzzy || sf.opt.Phrase != targetOpts.Phrase || sf.opt.Prefix != targetOpts.Prefix || sf.opt.MinPrefix != targetOpts.MinPrefix || sf.opt.MaxPrefix != targetOpts.MaxPrefix || sf.opt.Suffix != targetOpts.Suffix || sf.opt.Ngram != targetOpts.Ngram {
+		if sf.opt.Kind != FieldText || targetOpts.Kind != FieldText || targetOpts.IndexAlias != "" || sf.opt.Analyzer != targetOpts.Analyzer || sf.opt.Lowercase != targetOpts.Lowercase || sf.opt.Fuzzy != targetOpts.Fuzzy || sf.opt.Phrase != targetOpts.Phrase || sf.opt.Prefix != targetOpts.Prefix || sf.opt.MinPrefix != targetOpts.MinPrefix || sf.opt.MaxPrefix != targetOpts.MaxPrefix || sf.opt.Suffix != targetOpts.Suffix || sf.opt.Ngram != targetOpts.Ngram || sf.opt.MinGram != targetOpts.MinGram || sf.opt.MaxGram != targetOpts.MaxGram {
 			return nil, fmt.Errorf("field %q index_alias %q requires matching text-index options", sf.name, sf.opt.IndexAlias)
 		}
 		sf.fi = target
@@ -340,6 +370,16 @@ func New(cfg Config) (*Index, error) {
 	}
 	for i, sf := range ix.fieldList {
 		if col, ok := ix.strings[sf.name]; ok {
+			root := sf.opt.IndexAlias
+			if root == "" {
+				root = sf.opt.StoredAlias
+			}
+			if root != "" {
+				if ix.aliasColumns == nil {
+					ix.aliasColumns = make(map[string][]FieldID)
+				}
+				ix.aliasColumns[root] = append(ix.aliasColumns[root], sf.id)
+			}
 			ix.fieldList[i].stringsCol = col
 		}
 		if dense, ok := ix.numericDense[sf.name]; ok {
@@ -384,6 +424,7 @@ func (ix *Index) Close() error {
 	defer ix.mu.Unlock()
 	// The global extras registry otherwise roots every closed partition and all
 	// of its postings forever, including partitions opened by a single query.
+	ix.closed = true
 	extraIndexes.Delete(ix)
 	var err error
 	if ix.wal != nil {
@@ -439,6 +480,9 @@ func (ix *Index) upsert(id string, doc Document, log bool) error {
 }
 
 func (ix *Index) upsertLocked(id string, doc Document, log bool) error {
+	if ix.closed {
+		return os.ErrClosed
+	}
 	if id == "" {
 		return errors.New("id required")
 	}
@@ -453,27 +497,23 @@ func (ix *Index) upsertLocked(id string, doc Document, log bool) error {
 			ix.valScratch = valuesInto(v, ix.valScratch)
 			for _, raw := range ix.valScratch {
 				val := normalizeStringByKind(sf.special, raw, sf.opt.Lowercase)
-				if did, exists := sf.fi.unique[val]; exists && !ix.deleted.Has(did) && ix.externalID(did) != id {
+				if did, exists := sf.fi.unique[val]; exists && !ix.isDeletedOrExpiredLocked(did) && (ix.cfg.AppendOnly || ix.externalID(did) != id) {
 					return fmt.Errorf("unique constraint violation on %s=%s", sf.name, val)
 				}
 			}
 		}
 	}
-	if !ix.cfg.AppendOnly {
-		if old, ok := ix.extToDoc[id]; ok {
-			ix.deleted.Add(old)
-			ix.live.Remove(old)
-			ix.hasDeletes = true
+	if !ix.cfg.DisableSource || ix.wal != nil {
+		doc = cloneDoc(doc)
+	} else {
+		for _, sf := range ix.fieldList {
+			if sf.opt.TimeFormat != "" {
+				doc = cloneDoc(doc)
+				break
+			}
 		}
 	}
-	did := ix.nextDocID
-	ix.nextDocID++
-	if !ix.cfg.AppendOnly {
-		ix.extToDoc[id] = did
-	}
-	ix.live.Add(did)
-	ix.docToExt = append(ix.docToExt, id)
-	doc = cloneDoc(doc)
+
 	for _, sf := range ix.fieldList {
 		if sf.opt.Kind != FieldTime || sf.opt.TimeFormat == "" || doc[sf.name] == nil {
 			continue
@@ -484,13 +524,16 @@ func (ix *Index) upsertLocked(id string, doc Document, log bool) error {
 			}
 		}
 	}
+	if log && ix.wal != nil {
+		if err := ix.appendWALLocked(walRecord{Op: "upsert", ID: id, Doc: doc}); err != nil {
+			return err
+		}
+	}
+	did := ix.reserveDocLocked(id)
 	if !ix.cfg.DisableSource {
-		ix.docs = append(ix.docs, cloneDoc(doc))
+		ix.docs[did] = doc
 	}
 	ix.indexDocLocked(did, doc)
-	if log {
-		return ix.appendWALLocked(walRecord{Op: "upsert", ID: id, Doc: doc})
-	}
 	return nil
 }
 func (ix *Index) Delete(id string) error { return ix.delete(id, true) }
@@ -505,6 +548,12 @@ func (ix *Index) BatchDelete(ids []string) error {
 func (ix *Index) delete(id string, log bool) error {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
+	return ix.deleteLocked(id, log)
+}
+func (ix *Index) deleteLocked(id string, log bool) error {
+	if ix.closed {
+		return os.ErrClosed
+	}
 	if ix.cfg.AppendOnly {
 		return errors.New("delete by external id is disabled in append-only indexes")
 	}
@@ -512,13 +561,16 @@ func (ix *Index) delete(id string, log bool) error {
 	if !ok {
 		return nil
 	}
+	if log {
+		if err := ix.appendWALLocked(walRecord{Op: "delete", ID: id}); err != nil {
+			return err
+		}
+	}
 	ix.deleted.Add(did)
 	ix.live.Remove(did)
 	ix.hasDeletes = true
 	delete(ix.extToDoc, id)
-	if log {
-		return ix.appendWALLocked(walRecord{Op: "delete", ID: id})
-	}
+
 	return nil
 }
 
@@ -538,30 +590,70 @@ func (ix *Index) Get(id string) (Document, bool) {
 // documentLocked returns the source document when retained, otherwise it
 // reconstructs a result document from configured stored columns. Callers hold
 // at least the index read lock.
-func (ix *Index) documentLocked(id DocID) Document {
-	if int(id) < len(ix.docs) && ix.docs[id] != nil {
-		return cloneDoc(ix.docs[id])
+func (ix *Index) documentLocked(id DocID) Document { return ix.projectLocked(id, nil) }
+
+func (ix *Index) projectLocked(id DocID, fields []string) Document {
+	var source Document
+	if int(id) < len(ix.docs) {
+		source = ix.docs[id]
 	}
-	doc := make(Document, len(ix.fieldList))
-	for _, field := range ix.fieldList {
-		doc[field.name] = nil
+	if source != nil && len(fields) == 0 {
+		if ix.mappedRelease != nil {
+			return detachMappedValue(source).(Document)
+		}
+		return cloneDoc(source)
 	}
-	for field := range ix.strings {
-		if value, ok := ix.stringValue(field, id); ok {
-			doc[field] = value
+	n := len(fields)
+	if n == 0 {
+		n = len(ix.fieldList)
+	}
+	doc := make(Document, n)
+	add := func(sf *schemaField) {
+		name := sf.name
+		if source != nil {
+			if v, ok := source[name]; ok {
+				if ix.mappedRelease != nil {
+					v = detachMappedValue(v)
+				}
+				doc[name] = v
+			}
+			return
+		}
+		if s, ok := ix.stringValue(name, id); ok {
+			if ix.mappedRelease != nil {
+				s = strings.Clone(s)
+			}
+			doc[name] = s
+			return
+		}
+		doc[name] = nil
+		if sf.opt.Stored {
+			if v, ok := ix.numericValueLocked(name, id); ok {
+				switch sf.opt.Kind {
+				case FieldTime:
+					doc[name] = formatTemporalValue(int64(v), sf.opt.TimeFormat)
+				case FieldInt:
+					doc[name] = int64(v)
+				case FieldFloat:
+					doc[name] = v
+				}
+			}
 		}
 	}
-	// Time values use numeric columns for range queries. Older indexes and
-	// source-disabled bulk loads may not have a parallel stored string value,
-	// so format stored times from the numeric column for result documents.
-	for _, field := range ix.fieldList {
-		if field.opt.Kind != FieldTime || !field.opt.Stored || doc[field.name] != nil {
-			continue
+	if len(fields) > 0 {
+		for _, field := range fields {
+			if sf, ok := ix.fieldByNameLocked(field); ok {
+				add(sf)
+			} else if v, ok := source[field]; ok {
+				if ix.mappedRelease != nil {
+					v = detachMappedValue(v)
+				}
+				doc[field] = v
+			}
 		}
-		values := ix.numericDense[field.name]
-		exists := ix.numericExists[field.name]
-		if int(id) < len(values) && exists != nil && exists.Has(id) {
-			doc[field.name] = formatTemporalValue(int64(values[id]), field.opt.TimeFormat)
+	} else {
+		for i := range ix.fieldList {
+			add(&ix.fieldList[i])
 		}
 	}
 	return doc
@@ -603,12 +695,11 @@ func (ix *Index) setStringColumnLocked(field string, id DocID, value string) {
 	} else if opt.IndexAlias != "" {
 		root = opt.IndexAlias
 	}
-	for i := range ix.fieldList {
-		sf := &ix.fieldList[i]
-		if sf.name == root || sf.opt.IndexAlias == root || sf.opt.StoredAlias == root {
-			sf.stringsCol = col
-			ix.strings[sf.name] = col
-		}
+	ix.strings[root] = col
+	ix.fieldList[ix.fieldIDs[root]].stringsCol = col
+	for _, fid := range ix.aliasColumns[root] {
+		ix.fieldList[fid].stringsCol = col
+		ix.strings[ix.fieldList[fid].name] = col
 	}
 }
 func (ix *Index) Count(q Query) int {
@@ -618,22 +709,11 @@ func (ix *Index) Count(q Query) int {
 	// Avoid materializing complements for common count-only queries.
 	switch x := q.(type) {
 	case Term:
+		return ix.CountTerm(x.Field, x.Value)
+	case MatchAll:
 		ix.mu.RLock()
 		defer ix.mu.RUnlock()
-		opt := ix.cfg.Schema.Fields[x.Field]
-		if fi := ix.fields[x.Field]; fi != nil {
-			val := normalizeSpecialString(x.Field, x.Value, opt.Lowercase)
-			if did, ok := fi.unique[val]; ok && !ix.isDeletedOrExpiredLocked(did) {
-				return 1
-			}
-			if did := fi.termOne[val]; did != 0 && !ix.isDeletedOrExpiredLocked(did) {
-				return 1
-			}
-			if b := fi.terms[val]; b != nil {
-				return ix.countLiveLocked(b)
-			}
-		}
-		return 0
+		return ix.countLiveLocked(ix.live)
 	case Exists:
 		ix.mu.RLock()
 		defer ix.mu.RUnlock()
@@ -645,14 +725,9 @@ func (ix *Index) Count(q Query) int {
 		ix.mu.RLock()
 		defer ix.mu.RUnlock()
 		if fi := ix.fields[x.Field]; fi != nil {
-			return ix.live.Count() - ix.countLiveLocked(fi.exists)
+			return ix.countLiveLocked(ix.live) - ix.countLiveLocked(fi.exists)
 		}
-		return ix.live.Count()
-	case Not:
-		ix.mu.RLock()
-		live := ix.live.Count()
-		ix.mu.RUnlock()
-		return live - ix.Count(x.Q)
+		return ix.countLiveLocked(ix.live)
 	}
 	bm := q.eval(ix)
 	ix.mu.RLock()
@@ -664,7 +739,10 @@ func (ix *Index) countLiveLocked(bm *Bitmap) int {
 		return 0
 	}
 	if !ix.hasTTL {
-		return ix.live.Clone().AndInPlace(bm).Count()
+		if !ix.hasDeletes {
+			return bm.Count()
+		}
+		return ix.live.IntersectionCount(bm)
 	}
 	n := 0
 	bm.Each(func(id DocID) bool {
@@ -677,49 +755,29 @@ func (ix *Index) countLiveLocked(bm *Bitmap) int {
 }
 
 func (ix *Index) Search(req SearchRequest) Result {
-	start := int64(0)
-	if ix.cfg.CollectTook {
-		start = ix.clock.UnixNano()
-	}
-	if req.Limit <= 0 {
-		req.Limit = 20
-	}
-	if req.Query == nil {
-		req.Query = MatchAll{}
-	}
+	res, _ := ix.SearchInto(req, nil)
+	return res
+}
+func (ix *Index) searchAdvanced(req SearchRequest, dst []Hit, start int64) Result {
 	bm := req.Query.eval(ix)
-	if req.AfterDocID > 0 && len(req.Sort) == 0 && len(req.Facets) == 0 {
-		total := -1
-		if !req.SkipTotal {
-			total = ix.Count(req.Query)
-		}
-		hits := make([]Hit, 0, req.Limit)
-		ix.mu.RLock()
-		bm.EachAfter(req.AfterDocID, func(id DocID) bool {
-			if ix.isDeletedOrExpiredLocked(id) {
-				return true
-			}
-			h := Hit{ID: ix.externalID(id), DocID: id, Score: 1}
-			if req.WithDocs {
-				h.Doc = ix.documentLocked(id)
-			}
-			hits = append(hits, h)
-			return len(hits) < req.Limit
-		})
-		ix.mu.RUnlock()
-		return Result{Total: total, Hits: hits, Took: ix.elapsed(start)}
-	}
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
 	if global, ok := globalTermFromQuery(req.Query); ok && len(req.Sort) == 0 && len(req.Facets) == 0 {
 		ws := globalScorePool.Get().(*globalScoreWorkspace)
-		if cap(ws.scores) < int(ix.nextDocID) {
+		count := bm.Count()
+		sparse := int(ix.nextDocID) > 4096 && count < int(ix.nextDocID)/16
+		if sparse {
+			if ws.sparse == nil {
+				ws.sparse = make(map[DocID]float64, count)
+			}
+			ws.scores = ws.scores[:0]
+		} else if cap(ws.scores) < int(ix.nextDocID) {
 			ws.scores = make([]float64, ix.nextDocID)
 		} else {
 			ws.scores = ws.scores[:ix.nextDocID]
 		}
 		ws.touched = ws.touched[:0]
-		ix.globalBM25ScoresLocked(global, ws)
+		ix.globalBM25ScoresLocked(global, ws, bm, req.corpus)
 		hasPrefixField := false
 		for _, field := range ix.globalTermFields(global) {
 			if ix.cfg.Schema.Fields[field].Prefix {
@@ -732,19 +790,27 @@ func (ix *Index) Search(req SearchRequest) Result {
 		}
 		keep := req.Offset + req.Limit
 		if keep < req.Offset { // Guard integer overflow on unusually large requests.
-			keep = bm.Count()
+			keep = count
 		}
-		if keep > bm.Count() {
-			keep = bm.Count()
+		if keep > count {
+			keep = count
 		}
-		ranked := make([]scoredDoc, 0, keep)
+		ranked := ws.ranked[:0]
 		total := 0
 		bm.Each(func(id DocID) bool {
 			if !ix.isDeletedOrExpiredLocked(id) {
 				total++
-				score := ws.scores[id]
+				var score float64
+				if sparse {
+					score = ws.sparse[id]
+				} else {
+					score = ws.scores[id]
+				}
 				if score == 0 && (global.Fuzzy || hasPrefixField) {
 					score = 0.1
+				}
+				if req.after != nil && !req.after.before(score, req.ordinal, id) {
+					return true
 				}
 				candidate := scoredDoc{id: id, score: score}
 				if len(ranked) < keep {
@@ -761,52 +827,36 @@ func (ix *Index) Search(req SearchRequest) Result {
 			from = len(ranked)
 		}
 		to := from + req.Limit
-		if to > len(ranked) {
+		if to < from || to > len(ranked) {
 			to = len(ranked)
 		}
-		hits := make([]Hit, 0, to-from)
+		hits := dst[:0]
 		for _, rankedDoc := range ranked[from:to] {
 			id := rankedDoc.id
 			h := Hit{ID: ix.externalID(id), DocID: id, Score: rankedDoc.score}
 			if req.WithDocs {
-				h.Doc = ix.documentLocked(id)
+				h.Doc = ix.projectLocked(id, req.Projection)
 			}
 			hits = append(hits, h)
 		}
 		for _, id := range ws.touched {
 			ws.scores[id] = 0
 		}
-		globalScorePool.Put(ws)
-		return Result{Total: total, Hits: hits, Took: ix.elapsed(start)}
-	}
-	if len(req.Sort) == 0 && len(req.Facets) == 0 {
-		hits := make([]Hit, 0, req.Limit)
-		skipped := 0
-		total := -1
-		if !req.SkipTotal || req.AfterDocID == 0 {
-			total = ix.countLiveLocked(bm)
+		if cap(ranked) <= 8192 {
+			ws.ranked = ranked[:0]
 		}
-		bm.Each(func(id DocID) bool {
-			if ix.isDeletedOrExpiredLocked(id) {
-				return true
+		if sparse {
+			clear(ws.sparse)
+			if count > 65536 {
+				ws.sparse = nil
 			}
-			if skipped < req.Offset {
-				skipped++
-				return true
-			}
-			if len(hits) >= req.Limit {
-				return false
-			}
-			h := Hit{ID: ix.externalID(id), DocID: id, Score: 1}
-			if req.WithDocs {
-				h.Doc = ix.documentLocked(id)
-			}
-			hits = append(hits, h)
-			return len(hits) < req.Limit
-		})
+		}
+		if cap(ws.scores) <= 1<<20 {
+			globalScorePool.Put(ws)
+		}
 		return Result{Total: total, Hits: hits, Took: ix.elapsed(start)}
 	}
-	ids := make([]DocID, 0, req.Limit+req.Offset)
+	ids := make([]DocID, 0, bm.Count())
 	total := 0
 	bm.Each(func(id DocID) bool {
 		if ix.isDeletedOrExpiredLocked(id) {
@@ -825,14 +875,14 @@ func (ix *Index) Search(req SearchRequest) Result {
 		from = len(ids)
 	}
 	to := from + req.Limit
-	if to > len(ids) {
+	if to < from || to > len(ids) {
 		to = len(ids)
 	}
-	hits := make([]Hit, 0, to-from)
+	hits := dst[:0]
 	for _, id := range ids[from:to] {
 		h := Hit{ID: ix.externalID(id), DocID: id, Score: 1}
 		if req.WithDocs {
-			h.Doc = ix.documentLocked(id)
+			h.Doc = ix.projectLocked(id, req.Projection)
 		}
 		hits = append(hits, h)
 	}
@@ -865,14 +915,27 @@ func globalTermFromQuery(q Query) (GlobalTerm, bool) {
 	return GlobalTerm{}, false
 }
 
-func (ix *Index) globalBM25ScoresLocked(q GlobalTerm, ws *globalScoreWorkspace) {
-	add := func(id DocID, score float64) {
+func (ix *Index) globalBM25ScoresLocked(q GlobalTerm, ws *globalScoreWorkspace, candidates *Bitmap, corpus *scoreCorpus) {
+	scoreHit := func(id DocID, score float64) {
+		if len(ws.scores) == 0 {
+			ws.sparse[id] += score
+			return
+		}
 		if ws.scores[id] == 0 {
 			ws.touched = append(ws.touched, id)
 		}
 		ws.scores[id] += score
 	}
-	n := float64(ix.live.Count())
+	add := func(id DocID, score float64) {
+		if candidates.Has(id) {
+			scoreHit(id, score)
+		}
+	}
+	candidateCount := candidates.Count()
+	n := float64(ix.countLiveLocked(ix.live))
+	if corpus != nil {
+		n = corpus.n
+	}
 	fields := ix.globalTermFields(q)
 	for _, word := range q.Words {
 		for _, field := range fields {
@@ -887,43 +950,64 @@ func (ix *Index) globalBM25ScoresLocked(q GlobalTerm, ws *globalScoreWorkspace) 
 			if fi == nil {
 				continue
 			}
-			term := normalize(word, opt.Lowercase)
+			term := normalizeSpecialString(field, word, opt.Lowercase)
 			avgdl := 1.0
 			if docs := fi.exists.Count(); docs > 0 && fi.totalTokens > 0 {
 				avgdl = float64(fi.totalTokens) / float64(docs)
 			}
+			idfFor := func(t string, df float64) float64 {
+				if corpus != nil {
+					df = float64(corpus.df[scoreTerm{field, t}])
+				}
+				return math.Log(1 + (n-df+0.5)/(df+0.5))
+			}
+			if corpus != nil {
+				if c := corpus.lengths[field]; c.docs > 0 && c.tokens > 0 {
+					avgdl = float64(c.tokens) / float64(c.docs)
+				}
+			}
 			if did := fi.termOne[term]; did != 0 {
-				idf := math.Log(1 + (n-1+0.5)/(1+0.5))
+				idf := idfFor(term, 1)
 				add(did, idf*ix.bm25TFNormLocked(fi, term, did, avgdl))
 			}
 			if b := fi.terms[term]; b != nil {
-				df := float64(b.Count())
-				idf := math.Log(1 + (n-df+0.5)/(df+0.5))
-				b.Each(func(id DocID) bool { add(id, idf*ix.bm25TFNormLocked(fi, term, id, avgdl)); return true })
+				idf := idfFor(term, float64(ix.countLiveLocked(b)))
+				if candidateCount < b.Count()/4 {
+					candidates.Each(func(id DocID) bool {
+						if b.Has(id) {
+							scoreHit(id, idf*ix.bm25TFNormLocked(fi, term, id, avgdl))
+						}
+						return true
+					})
+				} else {
+					b.Each(func(id DocID) bool {
+						if candidates.Has(id) {
+							scoreHit(id, idf*ix.bm25TFNormLocked(fi, term, id, avgdl))
+						}
+						return true
+					})
+				}
 			}
 			if did, exists := fi.unique[term]; exists {
-				add(did, math.Log(1+(n-1+0.5)/(1+0.5))*ix.bm25TFNormLocked(fi, term, did, avgdl))
+				add(did, idfFor(term, 1)*ix.bm25TFNormLocked(fi, term, did, avgdl))
 			}
 			if q.Fuzzy && opt.Fuzzy && term != "" {
-				expanded := 0
-				for _, candidate := range fi.fuzzyTerms[term[0]] {
-					if candidate == term || abs(len(candidate)-len(term)) > 1 || levenshtein(candidate, term, 1) > 1 {
-						continue
+				fi.eachFuzzy(term, 1, 128, func(candidate string) {
+					if candidate == term {
+						return
+					}
+					if did := fi.unique[candidate]; did != 0 {
+						add(did, .8*idfFor(candidate, 1))
 					}
 					if did := fi.termOne[candidate]; did != 0 {
-						idf := math.Log(1 + (n-1+0.5)/(1+0.5))
+						idf := idfFor(candidate, 1)
 						add(did, .8*idf*ix.bm25TFNormLocked(fi, candidate, did, avgdl))
 					}
 					if posting := fi.terms[candidate]; posting != nil {
-						df := float64(posting.Count())
-						idf := math.Log(1 + (n-df+0.5)/(df+0.5))
+						idf := idfFor(candidate, float64(ix.countLiveLocked(posting)))
 						posting.Each(func(id DocID) bool { add(id, .8*idf*ix.bm25TFNormLocked(fi, candidate, id, avgdl)); return true })
 					}
-					expanded++
-					if expanded >= 128 {
-						break
-					}
-				}
+				})
 			}
 		}
 	}
@@ -1081,7 +1165,7 @@ func (ix *Index) facetsLocked(bm *Bitmap, names []string) map[string][]FacetBuck
 			}
 			if v, ok := ix.stringValue(field, id); ok {
 				counts[v]++
-			} else if n, ok := ix.numeric[field][id]; ok {
+			} else if n, ok := ix.numericValueLocked(field, id); ok {
 				counts[strconv.FormatFloat(n, 'f', -1, 64)]++
 			}
 			return true
@@ -1105,13 +1189,7 @@ func (ix *Index) Stats() Stats {
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
 	s := Stats{Docs: int(ix.nextDocID - 1), DeletedDocs: ix.deleted.Count(), Fields: len(ix.fields), NumericCols: len(ix.numeric), StringCols: len(ix.strings)}
-	live := 0
-	for id := DocID(1); id < ix.nextDocID; id++ {
-		if !ix.isDeletedOrExpiredLocked(id) {
-			live++
-		}
-	}
-	s.LiveDocs = live
+	s.LiveDocs = ix.countLiveLocked(ix.live)
 	s.Segments = 1
 	s.Shards = 1
 	for name, v := range ix.vectors {
@@ -1136,7 +1214,7 @@ func (ix *Index) Stats() Stats {
 			continue
 		}
 		seen[fi] = struct{}{}
-		s.Terms += len(fi.terms) + len(fi.termOne)
+		s.Terms += len(fi.terms) + len(fi.termOne) + len(fi.unique)
 		s.Prefixes += len(fi.prefix) + len(fi.prefixOne)
 		s.Suffixes += len(fi.suffix) + len(fi.suffixOne)
 		s.Ngrams += len(fi.ngram) + len(fi.ngramOne)
@@ -1187,9 +1265,6 @@ func (ix *Index) indexDocLocked(id DocID, doc Document) {
 				}
 			}
 			if ok {
-				if ix.numeric[field] == nil {
-					ix.numeric[field] = make(map[DocID]float64, ix.cfg.InitialCapacity)
-				}
 				ix.setNumericLocked(field, id, n)
 				if opt.Kind == FieldTime && sf.stringsCol != nil {
 					if raw, ok := v.(string); ok && raw != "" {
@@ -1228,7 +1303,7 @@ func (ix *Index) indexDocLocked(id DocID, doc Document) {
 			}
 			if first {
 				if sf.stringsCol != nil {
-					ix.setStringColumnLocked(sf.name, id, val)
+					ix.setStringColumnLocked(sf.name, id, raw)
 				}
 				if sf.special == specialIP {
 					if ip := net.ParseIP(val); ip != nil {
@@ -1254,7 +1329,7 @@ func (ix *Index) indexDocLocked(id DocID, doc Document) {
 			}
 			if opt.Lookup || opt.Kind == FieldKeyword || opt.Kind == FieldBool || opt.Kind == FieldInt || opt.Kind == FieldFloat || opt.Kind == FieldTime {
 				if opt.Unique {
-					fi.unique[val] = id
+					fi.putUnique(val, id, sf.opt.Fuzzy)
 				} else if opt.Kind != FieldInt && opt.Kind != FieldFloat && opt.Kind != FieldTime {
 					addTerm(fi, val, id, opt.Fuzzy)
 				}
@@ -1267,7 +1342,9 @@ func (ix *Index) indexDocLocked(id DocID, doc Document) {
 				}
 				for pos, t := range ix.tokens {
 					addTerm(fi, t, id, opt.Fuzzy)
-					addPos(fi, t, id, uint32(pos))
+					if opt.Kind == FieldText || opt.Phrase {
+						addPos(fi, t, id, uint32(pos))
+					}
 					if !sf.noDerived {
 						ix.indexDerivedLocked(fi, opt, t, id)
 					}
@@ -1325,7 +1402,7 @@ func postingCount(m map[string]*Bitmap, one map[string]DocID, term string) int {
 
 func postingBitmap(m map[string]*Bitmap, one map[string]DocID, term string, max DocID) *Bitmap {
 	if did := one[term]; did != 0 {
-		b := NewBitmapCap(max)
+		b := NewBitmap()
 		b.Add(did)
 		return b
 	}
@@ -1337,7 +1414,7 @@ func postingBitmap(m map[string]*Bitmap, one map[string]DocID, term string, max 
 
 func postingClone(m map[string]*Bitmap, one map[string]DocID, term string, max DocID) *Bitmap {
 	if did := one[term]; did != 0 {
-		b := NewBitmapCap(max)
+		b := NewBitmap()
 		b.Add(did)
 		return b
 	}
@@ -1358,13 +1435,19 @@ func addTerm(fi *fieldIndex, term string, id DocID, fuzzy bool) {
 		fi.patternCacheBytes = 0
 		fi.patternCacheMu.Unlock()
 	}
-	if fi.terms[term] == nil && fi.termOne[term] == 0 {
-		fi.termKeysDirty = true
+	if b := fi.terms[term]; b != nil {
+		b.Add(id)
+		return
 	}
-	if fuzzy && fi.termOne[term] == 0 && fi.terms[term] == nil {
-		fi.fuzzyTerms[term[0]] = append(fi.fuzzyTerms[term[0]], term)
+	if fi.termOne[term] != 0 {
+		addPosting(fi.terms, fi.termOne, term, id, fi.capHint)
+		return
 	}
-	addPosting(fi.terms, fi.termOne, term, id, fi.capHint)
+	fi.termKeysDirty = true
+	if fuzzy {
+		fi.addFuzzyTerm(term)
+	}
+	fi.termOne[term] = id
 }
 
 func addPosting(m map[string]*Bitmap, one map[string]DocID, term string, id DocID, _ DocID) {
@@ -1402,6 +1485,9 @@ func addPos(fi *fieldIndex, term string, id DocID, pos uint32) {
 	pm[id] = append(pm[id], pos)
 }
 func addPhrases(fi *fieldIndex, toks []string, id DocID) {
+	if fi.phrases == nil {
+		return
+	}
 	// Index short exact phrases because they dominate search-as-you-type and common phrase queries.
 	// Longer/sloppy phrases still use positional validation.
 	for n := 2; n <= 4; n++ {
@@ -1437,17 +1523,17 @@ func (ix *Index) termBitmap(field, value string) *Bitmap {
 	}
 	val := normalizeSpecialString(field, value, opt.Lowercase)
 	if did, ok := fi.unique[val]; ok && !ix.deleted.Has(did) {
-		r := NewBitmapCap(ix.nextDocID)
+		r := NewBitmap()
 		r.Add(did)
 		return r
 	}
 	if did := fi.termOne[val]; did != 0 && !ix.deleted.Has(did) {
-		r := NewBitmapCap(ix.nextDocID)
+		r := NewBitmap()
 		r.Add(did)
 		return r
 	}
 	if b := fi.terms[val]; b != nil {
-		return b
+		return b.Clone()
 	}
 	return NewBitmap()
 }
@@ -1467,7 +1553,7 @@ func (ix *Index) prefixBitmapWithin(field, value string, candidates *Bitmap) *Bi
 	}
 	val := normalize(value, opt.Lowercase)
 	if did := fi.prefixOne[val]; did != 0 && !ix.deleted.Has(did) {
-		r := NewBitmapCap(ix.nextDocID)
+		r := NewBitmap()
 		if candidates == nil || candidates.Has(did) {
 			r.Add(did)
 		}
@@ -1477,6 +1563,8 @@ func (ix *Index) prefixBitmapWithin(field, value string, candidates *Bitmap) *Bi
 	if b := fi.prefix[val]; b != nil {
 		if candidates != nil {
 			b = candidates.Clone().AndInPlace(b)
+		} else {
+			b = b.Clone()
 		}
 		ix.mu.RUnlock()
 		return b
@@ -1502,12 +1590,13 @@ func (ix *Index) suffixBitmap(field, value string) *Bitmap {
 	}
 	val := normalize(value, opt.Lowercase)
 	if did := fi.suffixOne[val]; did != 0 && !ix.deleted.Has(did) {
-		r := NewBitmapCap(ix.nextDocID)
+		r := NewBitmap()
 		r.Add(did)
 		ix.mu.RUnlock()
 		return r
 	}
 	if b := fi.suffix[val]; b != nil {
+		b = b.Clone()
 		ix.mu.RUnlock()
 		return b
 	}
@@ -1536,7 +1625,7 @@ func (ix *Index) ngramBitmap(field, value string) *Bitmap {
 	for _, g := range gs {
 		var b *Bitmap
 		if did := fi.ngramOne[g]; did != 0 && !ix.deleted.Has(did) {
-			b = NewBitmapCap(ix.nextDocID)
+			b = NewBitmap()
 			b.Add(did)
 		} else if bb := fi.ngram[g]; bb != nil {
 			b = bb
@@ -1692,7 +1781,7 @@ func (ix *Index) existsBitmap(field string) *Bitmap {
 	if fi == nil {
 		return NewBitmap()
 	}
-	return fi.exists
+	return fi.exists.Clone()
 }
 
 // withSortedNumericRead runs fn with a stable, sorted-by-value snapshot of a
@@ -1893,38 +1982,18 @@ func (ix *Index) fuzzyBitmap(field, value string, dist, limit int) *Bitmap {
 	if value == "" {
 		return NewBitmap()
 	}
-	if dist <= 0 {
-		dist = 1
-	}
-	if limit <= 0 {
-		limit = 256
-	}
-	r := NewBitmapCap(ix.nextDocID)
-	seen := 0
-	candidates := fi.fuzzyTerms[value[0]]
-	// For distance >1, include neighboring buckets only if the exact first-byte bucket is empty;
-	// this keeps the default typo path fast while still returning useful results.
-	if len(candidates) == 0 && dist > 1 {
-		for _, bucket := range fi.fuzzyTerms {
-			candidates = append(candidates, bucket...)
+	r := NewBitmap()
+	fi.eachFuzzy(value, dist, limit, func(term string) {
+		if id := fi.unique[term]; id != 0 {
+			r.Add(id)
+			return
 		}
-	}
-	for _, term := range candidates {
-		if abs(len(term)-len(value)) > dist {
-			continue
+		if did := fi.termOne[term]; did != 0 {
+			r.Add(did)
+		} else if b := fi.terms[term]; b != nil {
+			r = r.OrInPlace(b)
 		}
-		if levenshtein(term, value, dist) <= dist {
-			if did := fi.termOne[term]; did != 0 && !ix.deleted.Has(did) {
-				r.Add(did)
-			} else if b := fi.terms[term]; b != nil {
-				r = r.OrInPlace(b)
-			}
-			seen++
-			if seen >= limit {
-				break
-			}
-		}
-	}
+	})
 	return r
 }
 
@@ -2103,31 +2172,40 @@ func dir(p string) string {
 }
 
 type walRecord struct {
-	Seq uint64   `json:"seq,omitempty"`
-	Op  string   `json:"op"`
-	ID  string   `json:"id"`
-	Doc Document `json:"doc,omitempty"`
-	CRC uint32   `json:"crc,omitempty"`
+	Seq    uint64        `json:"seq,omitempty"`
+	Op     string        `json:"op"`
+	ID     string        `json:"id"`
+	Doc    Document      `json:"doc,omitempty"`
+	Values []SourceValue `json:"values,omitempty"`
+	CRC    uint32        `json:"crc,omitempty"`
 }
 
 func (ix *Index) appendWALLocked(r walRecord) error {
 	if ix.wal == nil {
 		return nil
 	}
-	ix.walSeq++
-	r.Seq = ix.walSeq
+	r.Seq = ix.walSeq + 1
 	r.CRC = walCRC(r)
 	b, err := json.Marshal(r)
 	if err != nil {
 		return err
 	}
 	b = append(b, '\n')
-	if _, err = ix.wal.Write(b); err != nil {
+	offset, err := ix.wal.Seek(0, io.SeekEnd)
+	if err != nil {
 		return err
 	}
-	if ix.cfg.WALSyncEveryWrite {
-		return ix.wal.Sync()
+	if _, err = ix.wal.Write(b); err == nil && ix.cfg.WALSyncEveryWrite {
+		err = ix.wal.Sync()
 	}
+	if err != nil {
+		// A failed or short append must not poison the next record.
+		if rollback := ix.wal.Truncate(offset); rollback != nil {
+			return errors.Join(err, rollback)
+		}
+		return errors.Join(err, ix.wal.Sync())
+	}
+	ix.walSeq = r.Seq
 	return nil
 }
 
@@ -2139,6 +2217,9 @@ func walCRC(r walRecord) uint32 {
 func (ix *Index) Flush() error {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
+	if ix.closed {
+		return os.ErrClosed
+	}
 	if ix.wal != nil {
 		return ix.wal.Sync()
 	}
@@ -2153,6 +2234,10 @@ func (ix *Index) ReplayWAL(path string) error {
 		return err
 	}
 	defer f.Close()
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	snapshotSeq := ix.walSeq
+	var previous uint64
 	rd := bufio.NewReader(f)
 	lineNo := 0
 	for {
@@ -2160,32 +2245,50 @@ func (ix *Index) ReplayWAL(path string) error {
 		if len(line) > 0 {
 			lineNo++
 			var r walRecord
-			if e := json.Unmarshal(line, &r); e != nil {
+			dec := json.NewDecoder(bytes.NewReader(line))
+			dec.UseNumber()
+			if e := dec.Decode(&r); e != nil || !json.Valid(line) {
 				if ix.cfg.StrictRecovery {
-					return fmt.Errorf("wal replay %s:%d: malformed record: %w", path, lineNo, e)
+					return fmt.Errorf("wal replay %s:%d: malformed record", path, lineNo)
 				}
 			} else if r.CRC != 0 && walCRC(r) != r.CRC {
 				if ix.cfg.StrictRecovery {
 					return fmt.Errorf("wal replay %s:%d: checksum mismatch", path, lineNo)
 				}
 			} else {
-				switch r.Op {
-				case "upsert":
-					if e := ix.upsert(r.ID, r.Doc, false); e != nil && ix.cfg.StrictRecovery {
-						return fmt.Errorf("wal replay %s:%d: upsert %q: %w", path, lineNo, r.ID, e)
+				if r.Seq > 0 && previous >= r.Seq && r.Seq > snapshotSeq && ix.cfg.StrictRecovery {
+					return fmt.Errorf("wal replay %s:%d: sequence out of order", path, lineNo)
+				}
+				previous = r.Seq
+				if r.Seq == 0 || r.Seq > ix.walSeq {
+					var applyErr error
+					switch r.Op {
+					case "upsert":
+						applyErr = ix.upsertLocked(r.ID, r.Doc, false)
+					case "row":
+						applyErr = ix.applyRecordLocked(&SourceRecord{ID: r.ID, Values: r.Values}, false)
+					case "delete":
+						applyErr = ix.deleteLocked(r.ID, false)
+					default:
+						applyErr = errors.New("unknown operation")
 					}
-				case "delete":
-					if e := ix.delete(r.ID, false); e != nil && ix.cfg.StrictRecovery {
-						return fmt.Errorf("wal replay %s:%d: delete %q: %w", path, lineNo, r.ID, e)
+					if applyErr != nil && ix.cfg.StrictRecovery {
+						return fmt.Errorf("wal replay %s:%d: %s: %w", path, lineNo, r.Op, applyErr)
 					}
-				default:
-					if ix.cfg.StrictRecovery {
-						return fmt.Errorf("wal replay %s:%d: unknown op %q", path, lineNo, r.Op)
+					if applyErr == nil {
+						ix.replayed++
 					}
+					ix.walSeq = max(ix.walSeq, r.Seq)
 				}
 			}
 		}
 		if err == io.EOF {
+			// Separate a torn final record from the next successful append.
+			if len(line) > 0 && ix.wal != nil && ix.wal.Name() == path {
+				if _, e := ix.wal.Write([]byte{'\n'}); e != nil {
+					return e
+				}
+			}
 			break
 		}
 		if err != nil {
@@ -2196,6 +2299,7 @@ func (ix *Index) ReplayWAL(path string) error {
 }
 
 type snapshot struct {
+	WALSeq  uint64              `json:"wal_seq,omitempty"`
 	Version int                 `json:"version,omitempty"`
 	Config  Config              `json:"config"`
 	Docs    map[string]Document `json:"docs,omitempty"`
@@ -2203,26 +2307,24 @@ type snapshot struct {
 }
 
 func (ix *Index) SaveSnapshot(path string) error {
-	dump, err := ix.persistentDump()
+	ix.snapshotMu.Lock()
+	defer ix.snapshotMu.Unlock()
+	ix.mu.RLock()
+	dump, err := ix.persistentDumpLocked()
+	snap := snapshot{Version: 3, WALSeq: ix.walSeq, Dump: dump}
+	ix.mu.RUnlock()
 	if err != nil {
 		return err
 	}
-	ix.mu.RLock()
-	snap := snapshot{Version: 2, Config: ix.cfg, Docs: map[string]Document{}, Dump: dump}
-	for id, did := range ix.extToDoc {
-		if !ix.isDeletedOrExpiredLocked(did) && int(did) < len(ix.docs) && ix.docs[did] != nil {
-			snap.Docs[id] = cloneDoc(ix.docs[did])
-		}
-	}
-	ix.mu.RUnlock()
 	if err := os.MkdirAll(dir(path), 0755); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	f, err := os.Create(tmp)
+	f, err := os.CreateTemp(dir(path), ".snapshot-*")
 	if err != nil {
 		return err
 	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
 	err = json.NewEncoder(f).Encode(snap)
 	if err == nil {
 		err = f.Sync()
@@ -2242,7 +2344,10 @@ func (ix *Index) SaveSnapshot(path string) error {
 func (ix *Index) LoadSnapshot(path string) error {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
 	}
 	defer f.Close()
 	var snap snapshot
@@ -2251,10 +2356,22 @@ func (ix *Index) LoadSnapshot(path string) error {
 	if err := dec.Decode(&snap); err != nil {
 		return err
 	}
+	if err := dec.Decode(new(any)); err != io.EOF {
+		return errors.New("unexpected trailing snapshot data")
+	}
+	if snap.Version == 3 && (snap.Dump == nil || snap.Dump.NextDocID == 0 || int(snap.Dump.NextDocID) != len(snap.Dump.DocToExt)) {
+		return errors.New("invalid snapshot document column")
+	}
+	if snap.Version > 3 {
+		return fmt.Errorf("unsupported snapshot version %d", snap.Version)
+	}
 	if snap.Dump != nil {
 		if err := ix.restorePersistentDump(snap.Dump); err != nil {
 			return err
 		}
+		ix.mu.Lock()
+		ix.walSeq = snap.WALSeq
+		ix.mu.Unlock()
 		if len(snap.Docs) > 0 {
 			ix.mu.Lock()
 			if len(ix.docs) < ix.externalIDCount() {
@@ -2270,7 +2387,9 @@ func (ix *Index) LoadSnapshot(path string) error {
 		return nil
 	}
 	for id, doc := range snap.Docs {
-		_ = ix.upsert(id, doc, false)
+		if err := ix.upsert(id, doc, false); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -2370,7 +2489,7 @@ func (ix *Index) EachTerm(field, value string, fn func(id string, docID DocID) b
 	if fi == nil {
 		return
 	}
-	val := normalize(value, opt.Lowercase)
+	val := normalizeSpecialString(field, value, opt.Lowercase)
 	if did, ok := fi.unique[val]; ok {
 		if !ix.isDeletedOrExpiredLocked(did) {
 			fn(ix.externalID(did), did)
@@ -2404,7 +2523,7 @@ func (ix *Index) CollectTerm(field, value string, dst []string) []string {
 	if fi == nil {
 		return dst
 	}
-	val := normalize(value, opt.Lowercase)
+	val := normalizeSpecialString(field, value, opt.Lowercase)
 	if did, ok := fi.unique[val]; ok {
 		if !ix.isDeletedOrExpiredLocked(did) {
 			dst = append(dst, ix.externalID(did))

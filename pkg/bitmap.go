@@ -103,7 +103,7 @@ func (b *Bitmap) Add(id DocID) {
 	} else {
 		b.sparse = append(b.sparse, id)
 	}
-	if shouldPromoteSparse(len(b.sparse), id) {
+	if shouldPromoteSparse(len(b.sparse), b.sparse[len(b.sparse)-1]) {
 		b.promote(id)
 	}
 }
@@ -165,7 +165,67 @@ func (b *Bitmap) Count() int {
 	}
 	return n
 }
-func (b *Bitmap) Empty() bool           { return b == nil || b.Count() == 0 }
+func (b *Bitmap) Empty() bool {
+	if b == nil {
+		return true
+	}
+	if len(b.sparse) > 0 {
+		return false
+	}
+	for _, w := range b.words {
+		if w != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// IntersectionCount counts matches without materializing a temporary posting.
+func (b *Bitmap) IntersectionCount(o *Bitmap) int {
+	if b == nil || o == nil {
+		return 0
+	}
+	n := 0
+	if b.isDense() && o.isDense() {
+		for i, w := range b.words[:min(len(b.words), len(o.words))] {
+			n += bits.OnesCount64(w & o.words[i])
+		}
+		return n
+	}
+	if b.isDense() || (!o.isDense() && len(o.sparse) < len(b.sparse)) {
+		b, o = o, b
+	}
+	for _, id := range b.sparse {
+		if o.Has(id) {
+			n++
+		}
+	}
+	return n
+}
+
+func (b *Bitmap) andNot(o *Bitmap) *Bitmap {
+	if b == nil || o == nil {
+		return b
+	}
+	if !b.isDense() {
+		out := b.sparse[:0]
+		for _, id := range b.sparse {
+			if !o.Has(id) {
+				out = append(out, id)
+			}
+		}
+		b.sparse = out
+	} else if o.isDense() {
+		for i, w := range o.words[:min(len(b.words), len(o.words))] {
+			b.words[i] &^= w
+		}
+	} else {
+		for _, id := range o.sparse {
+			b.Remove(id)
+		}
+	}
+	return b
+}
 func (b *Bitmap) And(o *Bitmap) *Bitmap { return b.Clone().AndInPlace(o) }
 func (b *Bitmap) Or(o *Bitmap) *Bitmap  { return b.Clone().OrInPlace(o) }
 func (b *Bitmap) OrInPlace(o *Bitmap) *Bitmap {
@@ -175,10 +235,18 @@ func (b *Bitmap) OrInPlace(o *Bitmap) *Bitmap {
 		}
 		return b
 	}
-	if b == nil || b.Empty() {
+	if b == nil {
 		return o.Clone()
 	}
-	if !b.isDense() && !o.isDense() && len(b.sparse)+len(o.sparse) <= sparseBitmapLimit {
+	if b == o {
+		return b
+	}
+	if b.Empty() {
+		b.words = append(b.words[:0], o.words...)
+		b.sparse = append(b.sparse[:0], o.sparse...)
+		return b
+	}
+	if !b.isDense() && !o.isDense() && !shouldPromoteSparse(len(b.sparse)+len(o.sparse), max(b.sparse[len(b.sparse)-1], o.sparse[len(o.sparse)-1])) {
 		merged := make([]DocID, 0, len(b.sparse)+len(o.sparse))
 		i, j := 0, 0
 		for i < len(b.sparse) && j < len(o.sparse) {
@@ -226,8 +294,15 @@ func (b *Bitmap) OrInPlace(o *Bitmap) *Bitmap {
 	return b
 }
 func (b *Bitmap) AndInPlace(o *Bitmap) *Bitmap {
-	if b == nil || o == nil || b.Empty() || o.Empty() {
+	if b == nil {
 		return NewBitmap()
+	}
+	if b == o || b.Empty() {
+		return b
+	}
+	if o == nil || o.Empty() {
+		b.Reset()
+		return b
 	}
 	if !b.isDense() {
 		out := b.sparse[:0]

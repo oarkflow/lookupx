@@ -9,8 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"math"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -176,10 +179,13 @@ func (f FileCheckpoint) Save(ctx context.Context, name string, seq uint64) error
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(dir(f.Path), 0755); err != nil {
+	return writeCheckpoint(ctx, f.Path, b)
+}
+func writeCheckpoint(ctx context.Context, path string, b []byte) error {
+	if err := os.MkdirAll(dir(path), 0755); err != nil {
 		return err
 	}
-	tmpFile, err := os.CreateTemp(dir(f.Path), ".checkpoint-*.tmp")
+	tmpFile, err := os.CreateTemp(dir(path), ".checkpoint-*.tmp")
 	if err != nil {
 		return err
 	}
@@ -206,11 +212,11 @@ func (f FileCheckpoint) Save(ctx context.Context, name string, seq uint64) error
 		_ = os.Remove(tmp)
 		return err
 	}
-	if err := os.Rename(tmp, f.Path); err != nil {
+	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
-	dirFile, err := os.Open(dir(f.Path))
+	dirFile, err := os.Open(dir(path))
 	if err != nil {
 		return err
 	}
@@ -242,44 +248,7 @@ func (f FileCheckpoint) Reset(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(dir(f.Path), 0755); err != nil {
-		return err
-	}
-	tmpFile, err := os.CreateTemp(dir(f.Path), ".checkpoint-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmp := tmpFile.Name()
-	if err := tmpFile.Chmod(0600); err != nil {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if _, err := tmpFile.Write(b); err == nil {
-		err = tmpFile.Sync()
-	}
-	closeErr := tmpFile.Close()
-	if err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if closeErr != nil {
-		_ = os.Remove(tmp)
-		return closeErr
-	}
-	if err := os.Rename(tmp, f.Path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	dirFile, err := os.Open(dir(f.Path))
-	if err != nil {
-		return err
-	}
-	if err := dirFile.Sync(); err != nil {
-		_ = dirFile.Close()
-		return err
-	}
-	return dirFile.Close()
+	return writeCheckpoint(ctx, f.Path, b)
 }
 
 type BulkOptions struct {
@@ -392,6 +361,9 @@ func (ix *Index) IndexFrom(ctx context.Context, src Source, opt BulkOptions) (Bu
 			return err
 		}
 		if opt.Checkpoint != nil && stats.LastSeq > 0 && stats.Seen-lastCheckpointSeen >= uint64(opt.CheckpointEvery) {
+			if err := ix.Flush(); err != nil {
+				return err
+			}
 			if err := opt.Checkpoint.Save(ctx, opt.Name, stats.LastSeq); err != nil {
 				return err
 			}
@@ -423,18 +395,10 @@ func (ix *Index) IndexFrom(ctx context.Context, src Source, opt BulkOptions) (Bu
 			rec.Reset()
 			continue
 		}
-		var slot SourceRecord
-		if len(batch) < cap(batch) {
-			batch = append(batch, SourceRecord{})
-			slot = batch[len(batch)-1]
-		} else {
-			batch = append(batch, SourceRecord{})
-			slot = batch[len(batch)-1]
-		}
-		slot.ID = rec.ID
-		slot.Seq = rec.Seq
+		batch = batch[:len(batch)+1]
+		slot := &batch[len(batch)-1]
+		slot.ID, slot.Seq = rec.ID, rec.Seq
 		slot.Values = append(slot.Values[:0], rec.Values...)
-		batch[len(batch)-1] = slot
 		if len(batch) >= opt.BatchSize {
 			if err := flush(); err != nil {
 				return stats, err
@@ -448,7 +412,10 @@ func (ix *Index) IndexFrom(ctx context.Context, src Source, opt BulkOptions) (Bu
 	if err := flush(); err != nil {
 		return stats, err
 	}
-	if opt.Checkpoint != nil && stats.LastSeq > 0 {
+	if opt.Checkpoint != nil && stats.LastSeq > 0 && stats.Seen > lastCheckpointSeen {
+		if err := ix.Flush(); err != nil {
+			return stats, err
+		}
 		if err := opt.Checkpoint.Save(ctx, opt.Name, stats.LastSeq); err != nil {
 			return stats, err
 		}
@@ -473,55 +440,100 @@ func (ix *Index) indexSourceBatch(batch []SourceRecord, skipBad bool) (indexed, 
 			}
 			continue
 		}
-		did := ix.reserveDocLocked(rec.ID)
-		w := RowWriter{ix: ix, did: did}
-		for j := range rec.Values {
-			v := &rec.Values[j]
-			switch v.Kind {
-			case ValueKeyword:
-				if v.Normalized {
-					w.KeywordNormalized(v.Field, v.String)
-				} else {
-					w.Keyword(v.Field, v.String)
-				}
-			case ValueText:
-				if v.Normalized {
-					w.TextNormalized(v.Field, v.String)
-				} else {
-					w.Text(v.Field, v.String)
-				}
-			case ValueNumber:
-				w.Float(v.Field, v.Number)
-			case ValueTimeUnix:
-				w.timeValue(v.Field, v.Number, v.Source)
-			case ValueVector:
-				if int(v.Field) < len(ix.fieldList) {
-					name := ix.fieldList[v.Field].name
-					ix.fieldList[v.Field].fi.exists.AddUnsafe(w.did)
-					ix.addVectorLocked(name, w.did, v.Vector)
-				}
-			}
-			if w.err != nil {
-				break
-			}
-		}
-		if w.err != nil {
+		if err := ix.applyRecordLocked(rec, true); err != nil {
 			skipped++
-			if !skipBad {
-				return indexed, skipped, lastSeq, w.err
+			var walErr *walWriteError
+			if !skipBad || errors.As(err, &walErr) || errors.Is(err, os.ErrClosed) {
+				return indexed, skipped, lastSeq, err
 			}
 			continue
 		}
-		if !ix.cfg.DisableSource {
-			ix.docs[did] = ix.sourceRecordDoc(rec)
-		}
-		ix.updateTupleCompositeFromSource(rec, did)
-		ix.updateGenericCompositesFromSource(rec, did)
 		indexed++
 		lastSeq = rec.Seq
 	}
 	return indexed, skipped, lastSeq, nil
 }
+
+// Validation and WAL append must precede reserving a DocID, which retires the old row.
+func (ix *Index) applyRecordLocked(rec *SourceRecord, log bool) error {
+	if ix.closed {
+		return os.ErrClosed
+	}
+	if rec.ID == "" {
+		return errors.New("id required")
+	}
+	for i := range rec.Values {
+		v := &rec.Values[i]
+		sf := ix.fieldByID(v.Field)
+		if sf == nil || v.Kind > ValueVector {
+			return errors.New("invalid source field")
+		}
+		if sf.opt.Unique && v.Kind != ValueKeyword || (v.Kind == ValueVector) != (sf.opt.Kind == FieldVector || sf.opt.Dim > 0) {
+			return fmt.Errorf("incompatible source value for field %q", sf.name)
+		}
+		switch v.Kind {
+		case ValueKeyword:
+			if sf.opt.Unique {
+				key := v.String
+				if !v.Normalized || sf.opt.Lowercase {
+					key = normalizeStringByKind(sf.special, key, sf.opt.Lowercase)
+				}
+				if old := sf.fi.unique[key]; old != 0 && !ix.isDeletedOrExpiredLocked(old) && (ix.cfg.AppendOnly || ix.externalID(old) != rec.ID) {
+					return fmt.Errorf("unique constraint violation on %s", sf.name)
+				}
+			}
+		case ValueNumber, ValueTimeUnix:
+			if math.IsNaN(v.Number) || math.IsInf(v.Number, 0) {
+				return errors.New("non-finite numeric value")
+			}
+		case ValueVector:
+			if len(v.Vector) == 0 || sf.opt.Dim > 0 && len(v.Vector) != sf.opt.Dim {
+				return errors.New("vector dimension mismatch")
+			}
+			for _, x := range v.Vector {
+				if math.IsNaN(x) || math.IsInf(x, 0) {
+					return errors.New("non-finite vector")
+				}
+			}
+		}
+	}
+	if log && ix.wal != nil {
+		if err := ix.appendWALLocked(walRecord{Op: "row", ID: rec.ID, Values: rec.Values}); err != nil {
+			return &walWriteError{err}
+		}
+	}
+	did := ix.reserveDocLocked(rec.ID)
+	w := RowWriter{ix: ix, did: did}
+	for i := range rec.Values {
+		v := &rec.Values[i]
+		switch v.Kind {
+		case ValueKeyword:
+			w.keyword(v.Field, v.String, v.Normalized)
+		case ValueText:
+			w.text(v.Field, v.String, v.Normalized)
+		case ValueNumber:
+			w.number(v.Field, v.Number)
+		case ValueTimeUnix:
+			w.timeValue(v.Field, v.Number, v.Source)
+		case ValueVector:
+			sf := &ix.fieldList[v.Field]
+			sf.fi.exists.AddUnsafe(did)
+			ix.addVectorLocked(sf.name, did, v.Vector)
+		}
+	}
+	if !ix.cfg.DisableSource {
+		ix.docs[did] = ix.sourceRecordDoc(rec)
+	}
+	if _, ok := extraIndexes.Load(ix); ok {
+		ix.updateTupleCompositeFromSource(rec, did)
+		ix.updateGenericCompositesFromSource(rec, did)
+	}
+	return nil
+}
+
+type walWriteError struct{ error }
+
+func (e *walWriteError) Unwrap() error { return e.error }
 
 // sourceRecordDoc reconstructs a best-effort Document from a SourceRecord's
 // typed values, keyed by schema field name. Bulk sources (SQL/CSV/JSONL/
@@ -561,44 +573,9 @@ func (ix *Index) sourceRecordDoc(rec *SourceRecord) Document {
 }
 
 func (ix *Index) indexSourceRecord(rec *SourceRecord) error {
-	w := ix.BeginFast(rec.ID)
-	did := w.did
-	for i := range rec.Values {
-		v := &rec.Values[i]
-		switch v.Kind {
-		case ValueKeyword:
-			if v.Normalized {
-				w.KeywordNormalized(v.Field, v.String)
-			} else {
-				w.Keyword(v.Field, v.String)
-			}
-		case ValueText:
-			if v.Normalized {
-				w.TextNormalized(v.Field, v.String)
-			} else {
-				w.Text(v.Field, v.String)
-			}
-		case ValueNumber:
-			w.Float(v.Field, v.Number)
-		case ValueTimeUnix:
-			w.timeValue(v.Field, v.Number, v.Source)
-		case ValueVector:
-			if int(v.Field) < len(ix.fieldList) {
-				name := ix.fieldList[v.Field].name
-				ix.fieldList[v.Field].fi.exists.AddUnsafe(w.did)
-				ix.addVectorLocked(name, w.did, v.Vector)
-			}
-		}
-	}
-	if w.err == nil && !ix.cfg.DisableSource {
-		ix.docs[did] = ix.sourceRecordDoc(rec)
-	}
-	err := w.Commit()
-	if err == nil {
-		ix.updateTupleCompositeFromSource(rec, did)
-		ix.updateGenericCompositesFromSource(rec, did)
-	}
-	return err
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	return ix.applyRecordLocked(rec, true)
 }
 
 // SliceSource is useful for tests and small embedded imports.
@@ -1138,6 +1115,9 @@ func (ix *Index) CompileDatasourceLookup(raw string) (Query, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid lookup query: %w", err)
 	}
+	return ix.compileLookupValues(vals)
+}
+func (ix *Index) compileLookupValues(vals url.Values) (Query, error) {
 	termFields := make([]string, 0, len(vals["term_field"]))
 	termFieldSeen := make(map[string]struct{}, len(vals["term_field"]))
 	for _, rawField := range vals["term_field"] {
@@ -1168,8 +1148,9 @@ func (ix *Index) CompileDatasourceLookup(raw string) (Query, error) {
 	filters := make([]Query, 0, len(vals))
 	latestDateField := ""
 	var latestGroupBy []string
-	for field, values := range vals {
-		if field == "limit" || field == "offset" || field == "fuzzy" || field == "profile" || field == "verbose" || field == "with_docs" || field == "term_field" {
+	for _, field := range slices.Sorted(maps.Keys(vals)) {
+		values := vals[field]
+		if field == "cursor" || field == "projection" || field == "limit" || field == "offset" || field == "fuzzy" || field == "profile" || field == "verbose" || field == "with_docs" || field == "term_field" {
 			continue
 		}
 		if field == "term" {

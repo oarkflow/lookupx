@@ -99,6 +99,16 @@ type LookupRuleDef struct {
 
 // SchemaFieldDef configures one field in an index schema.
 type SchemaFieldDef struct {
+	MinPrefix   int    `bcl:"min_prefix" json:"min_prefix,omitempty"`
+	MaxPrefix   int    `bcl:"max_prefix" json:"max_prefix,omitempty"`
+	Suffix      bool   `bcl:"suffix" json:"suffix,omitempty"`
+	Ngram       bool   `bcl:"ngram" json:"ngram,omitempty"`
+	MinGram     int    `bcl:"min_gram" json:"min_gram,omitempty"`
+	MaxGram     int    `bcl:"max_gram" json:"max_gram,omitempty"`
+	Fuzzy       bool   `bcl:"fuzzy" json:"fuzzy,omitempty"`
+	Phrase      bool   `bcl:"phrase" json:"phrase,omitempty"`
+	Analyzer    string `bcl:"analyzer" json:"analyzer,omitempty"`
+	Unique      bool   `bcl:"unique" json:"unique,omitempty"`
 	ID          string `bcl:",id" json:"id"`
 	Kind        string `bcl:"kind" json:"kind,omitempty"`
 	Indexed     bool   `bcl:"indexed" json:"indexed,omitempty"`
@@ -181,7 +191,7 @@ func (idx IndexDef) ToConfig() Config {
 					timeFormat = strings.ToLower(field.Kind)
 				}
 			}
-			schema.Fields[field.ID] = FieldOptions{Kind: kind, TimeFormat: timeFormat, Indexed: field.Indexed, Stored: field.Stored, StoredOnly: field.StoredOnly, IndexAlias: field.IndexAlias, StoredAlias: field.StoredAlias, Lookup: field.Lookup, TermSearch: field.TermSearch, Lowercase: field.Lowercase, Prefix: field.Prefix, Sortable: field.Sortable, Facetable: field.Facetable}
+			schema.Fields[field.ID] = FieldOptions{Kind: kind, TimeFormat: timeFormat, Indexed: field.Indexed, Stored: field.Stored, StoredOnly: field.StoredOnly, IndexAlias: field.IndexAlias, StoredAlias: field.StoredAlias, Lookup: field.Lookup, TermSearch: field.TermSearch, Lowercase: field.Lowercase, Prefix: field.Prefix, MinPrefix: field.MinPrefix, MaxPrefix: field.MaxPrefix, Suffix: field.Suffix, Ngram: field.Ngram, MinGram: field.MinGram, MaxGram: field.MaxGram, Fuzzy: field.Fuzzy, Phrase: field.Phrase, Analyzer: field.Analyzer, Unique: field.Unique, Sortable: field.Sortable, Facetable: field.Facetable}
 		}
 	}
 	rules := make([]LookupRule, 0, len(idx.LookupRules))

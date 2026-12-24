@@ -1,6 +1,7 @@
 package pkg
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -42,15 +43,130 @@ func (ix *Index) validateDocumentLocked(doc Document) error {
 	return nil
 }
 
-// Compact rebuilds mutable acceleration structures and drops stale vector nodes
-// for deleted/expired documents. It is intentionally conservative: postings keep
-// tombstones for correctness, while vector graphs are rebuilt to avoid long-run
-// update/delete degradation.
-func (ix *Index) Compact() error {
+// Compact removes deleted postings without renumbering live documents.
+func (ix *Index) Compact() error { return ix.compact(context.Background()) }
+
+// CompactAsync schedules one compaction. Cancellation is checked between
+// fields. Each field is individually consistent when its write lock is released.
+func (ix *Index) CompactAsync(ctx context.Context) <-chan error {
+	done := make(chan error, 1)
+	go func() { defer close(done); done <- ix.compact(ctx) }()
+	return done
+}
+
+func (ix *Index) compact(ctx context.Context) error {
 	if ix == nil {
 		return errors.New("nil index")
 	}
-	return ix.RebuildVectorIndexes()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ix.mu.RLock()
+	mapped, deleted := ix.mappedRelease != nil, ix.hasDeletes
+	ix.mu.RUnlock()
+	if mapped {
+		return errors.New("cannot compact a mapped serving partition")
+	}
+	if err := ix.RebuildVectorIndexes(); err != nil || !deleted {
+		return err
+	}
+	for name, opt := range ix.cfg.Schema.Fields {
+		if opt.IndexAlias != "" {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		ix.mu.Lock()
+		ix.compactFieldLocked(name)
+		ix.mu.Unlock()
+	}
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	ix.deleted.Each(func(id DocID) bool {
+		if int(id) < len(ix.docs) {
+			ix.docs[id] = nil
+		}
+		delete(ix.expires, id)
+		return true
+	})
+	return nil
+}
+
+func (ix *Index) compactFieldLocked(name string) {
+	fi := ix.fields[name]
+	if fi == nil {
+		return
+	}
+	for _, one := range []map[string]DocID{fi.unique, fi.termOne, fi.prefixOne, fi.suffixOne, fi.ngramOne, fi.phraseOne} {
+		for key, id := range one {
+			if ix.deleted.Has(id) {
+				delete(one, key)
+			}
+		}
+	}
+	for _, many := range []map[string]*Bitmap{fi.terms, fi.prefix, fi.suffix, fi.ngram, fi.phrases} {
+		for key, b := range many {
+			b.andNot(ix.deleted)
+			if b.Empty() {
+				delete(many, key)
+			}
+		}
+	}
+	for key, ids := range fi.positions {
+		for id := range ids {
+			if ix.deleted.Has(id) {
+				delete(ids, id)
+			}
+		}
+		if len(ids) == 0 {
+			delete(fi.positions, key)
+		}
+	}
+	for key, ids := range fi.extraTF {
+		for id := range ids {
+			if ix.deleted.Has(id) {
+				delete(ids, id)
+			}
+		}
+		if len(ids) == 0 {
+			delete(fi.extraTF, key)
+		}
+	}
+	for first, terms := range fi.fuzzyTerms {
+		kept := terms[:0]
+		for _, term := range terms {
+			if fi.terms[term] != nil || fi.termOne[term] != 0 || fi.unique[term] != 0 {
+				kept = append(kept, term)
+			}
+		}
+		clear(terms[len(kept):])
+		fi.fuzzyTerms[first] = kept
+	}
+	fi.exists.andNot(ix.deleted)
+	fi.termKeys = nil
+	fi.patternCache = nil
+	fi.patternCacheOrder = nil
+	fi.patternCacheBytes = 0
+	if ex := ix.numericExists[name]; ex != nil {
+		ex.andNot(ix.deleted)
+		ix.numDirty[name] = true
+	}
+	ix.deleted.Each(func(id DocID) bool {
+		if int(id) < len(fi.docLengths) {
+			fi.totalTokens -= uint64(fi.docLengths[id])
+			fi.docLengths[id] = 0
+		}
+		if col := ix.strings[name]; int(id) < len(col) {
+			col[id] = ""
+		}
+		delete(ix.numeric[name], id)
+		delete(ix.ip4[name], id)
+		return true
+	})
+	if ix.ip4[name] != nil {
+		ix.ip4Dirty[name] = true
+	}
 }
 
 // RebuildVectorIndexes rebuilds every vector ANN graph from currently live

@@ -4,6 +4,8 @@ LookupX is a dependency-free Go lookup/search engine focused on fast exact looku
 
 This zip contains a working implementation, tests, benchmarks, CLI server, HTTP API, and examples.
 
+[Query performance, paging, recovery and benchmark results](docs/search-reliability.md)
+
 ## Features
 
 - Exact keyword lookup
@@ -440,13 +442,13 @@ Current validation from this generated package:
 
 ```text
 go test ./...                         PASS
-go test ./lookup -bench=. -benchmem   PASS
+go test ./pkg -bench=. -benchmem   PASS
 ```
 
 Benchmarking now focuses only on indexing and querying:
 
 ```bash
-go test ./lookup -bench=. -benchmem -run '^$'
+go test ./pkg -bench=. -benchmem -run '^$'
 ```
 
 Only these top-level groups are exposed by default:
@@ -492,13 +494,13 @@ go run ./examples/httpserver   # authenticated HTTP API server on :8090
 The benchmark suite now covers lookup/search, filters, boolean execution, vector search, sorting/facets, hot-path iterators, indexing, durability, and helper data structures:
 
 ```bash
-go test ./lookup -bench=. -benchmem
+go test ./pkg -bench=. -benchmem
 ```
 
 For a faster smoke benchmark:
 
 ```bash
-go test ./lookup -bench=. -benchmem -run '^$'
+go test ./pkg -bench=. -benchmem -run '^$'
 ```
 
 Covered operations include:
@@ -601,7 +603,7 @@ The generic `Upsert(id, Document)` API is flexible and production-safe, but it s
 Default benchmarks now only include indexing and searching:
 
 ```bash
-go test ./lookup -bench=. -benchmem
+go test ./pkg -bench=. -benchmem
 ```
 
 Recent validation on the container used for this build:
@@ -628,7 +630,7 @@ For the lowest-allocation ingestion path:
 Focused benchmark command:
 
 ```bash
-go test ./lookup -bench=. -benchmem
+go test ./pkg -bench=. -benchmem
 ```
 
 The default suite intentionally includes only indexing and searching benchmarks.
@@ -674,7 +676,7 @@ The flexible `Upsert(id, Document)` API remains available, but the fastest path 
 Default benchmarks are intentionally limited to indexing and searching only:
 
 ```bash
-go test ./lookup -bench=. -benchmem
+go test ./pkg -bench=. -benchmem
 ```
 
 The important hot-path benchmarks are:
@@ -731,7 +733,7 @@ Run:
 
 ```bash
 go test ./...
-go test ./lookup -bench=. -benchmem
+go test ./pkg -bench=. -benchmem
 go run ./examples/complete
 ```
 

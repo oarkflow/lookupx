@@ -2,10 +2,12 @@ package pkg
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -20,6 +22,11 @@ import (
 // through the manager's existing Reloading/Progress fields, so callers that
 // already poll ManagedIndexInfo see live progress for free.
 func RebuildPartitionedIndex(ctx context.Context, mgr *MultiIndexManager, dataDir, indexID string) (PartitionedBuildStats, error) {
+	indexID = cleanIndexID(indexID)
+	if _, busy := mgr.builds.LoadOrStore(indexID, struct{}{}); busy {
+		return PartitionedBuildStats{}, fmt.Errorf("index %q already rebuilding", indexID)
+	}
+	defer mgr.builds.Delete(indexID)
 	managed, ok := mgr.Managed(indexID)
 	if !ok {
 		return PartitionedBuildStats{}, fmt.Errorf("index %q not found", indexID)
@@ -119,6 +126,37 @@ func RebuildPartitionedIndex(ctx context.Context, mgr *MultiIndexManager, dataDi
 	return stats, nil
 }
 
+// RollbackPartitionedIndex validates the retained complete catalog and
+// atomically republishes it. Rebuilds through the same manager are excluded.
+func RollbackPartitionedIndex(ctx context.Context, mgr *MultiIndexManager, dataDir, indexID string) error {
+	indexID = cleanIndexID(indexID)
+	if _, busy := mgr.builds.LoadOrStore(indexID, struct{}{}); busy {
+		return fmt.Errorf("index %q already rebuilding", indexID)
+	}
+	defer mgr.builds.Delete(indexID)
+	managed, ok := mgr.Managed(indexID)
+	if !ok {
+		return fmt.Errorf("index %q not found", indexID)
+	}
+	path := filepath.Join(dataDir, indexID, "partitions.json")
+	previous, err := LoadPartitionDataset(path + ".previous")
+	if err != nil {
+		return err
+	}
+	for _, man := range previous.Generations {
+		if man.Summary != nil && man.Summary.Schema != summarySchema(managed.Config) {
+			return errors.New("rollback schema differs from active schema")
+		}
+	}
+	if report := ValidatePartitionDataset(ctx, previous, managed.Config); !report.OK {
+		return fmt.Errorf("rollback validation failed: %s", report.Issues[0].Message)
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	return previous.Save(path)
+}
+
 // CleanupUnreferencedPartitionBuilds removes partition indexes left behind
 // by retries or replaced builds. The published catalog is the source of
 // truth: every partition it references remains available to active queries.
@@ -143,6 +181,13 @@ func CleanupUnreferencedPartitionBuilds(dataDir, indexID string) (int, error) {
 			keep[cleanIndexID(manifest.IndexID)] = struct{}{}
 		}
 	}
+	previous, prevErr := LoadPartitionDataset(catalogPath + ".previous")
+	if prevErr != nil && !os.IsNotExist(prevErr) {
+		return 0, prevErr
+	}
+	for _, man := range previous.Generations {
+		keep[cleanIndexID(man.IndexID)] = struct{}{}
+	}
 	entries, err := os.ReadDir(dataDir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -155,6 +200,18 @@ func CleanupUnreferencedPartitionBuilds(dataDir, indexID string) (int, error) {
 	for _, entry := range entries {
 		name := strings.ToLower(entry.Name())
 		if !entry.IsDir() || !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		// Only remove engine-generated build directories, never a user
+		// index that happens to share the prefix.
+		tail := strings.TrimPrefix(name, prefix)
+		if len(tail) < 32 || tail[24:26] != "-p" {
+			continue
+		}
+		if _, err := hex.DecodeString(tail[:24]); err != nil {
+			continue
+		}
+		if _, err := strconv.ParseUint(tail[26:], 10, 64); err != nil {
 			continue
 		}
 		if _, referenced := keep[name]; referenced {

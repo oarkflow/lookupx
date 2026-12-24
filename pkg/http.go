@@ -2,6 +2,8 @@ package pkg
 
 import (
 	"crypto/subtle"
+	"fmt"
+	"math"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -18,6 +20,9 @@ type Server struct {
 }
 
 type WireQuery struct {
+	Projection     []string    `json:"projection,omitempty"`
+	Cursor         string      `json:"cursor,omitempty"`
+	Profile        bool        `json:"profile,omitempty"`
 	Type           string      `json:"type"`
 	Field          string      `json:"field,omitempty"`
 	Value          string      `json:"value,omitempty"`
@@ -147,4 +152,68 @@ func (s *Server) observeLatency(d time.Duration) {
 		idx = 4
 	}
 	atomic.AddUint64(&s.LatencyBuckets[idx], 1)
+}
+
+// Keep the HTTP result window bounded. Larger exports use cursor paging.
+const maxOffset = 100000
+
+func (w WireQuery) validate(ix *Index, depth int) error {
+	if depth > 32 {
+		return fmt.Errorf("query nesting exceeds 32 levels")
+	}
+	switch strings.ToLower(w.Type) {
+	case "", "all", "match_all", "term", "terms", "in", "prefix", "suffix", "contains", "fuzzy", "exists", "missing", "range", "phrase", "proximity", "cidr", "domain_wildcard", "compound", "vector", "and", "or", "bool", "simple":
+	default:
+		return fmt.Errorf("unsupported query type %q", w.Type)
+	}
+	if w.Offset < 0 || w.Offset > maxOffset || w.Limit < 0 {
+		return fmt.Errorf("invalid limit or offset, use a cursor for deep pages")
+	}
+	if strings.EqualFold(w.Type, "range") {
+		if w.GTE != nil && w.GT != nil || w.LTE != nil && w.LT != nil {
+			return fmt.Errorf("range has conflicting bounds")
+		}
+		for _, v := range []any{w.GTE, w.GT, w.LTE, w.LT} {
+			if v != nil {
+				if f, ok := toFloatScalar(v); !ok || math.IsNaN(f) || math.IsInf(f, 0) {
+					return fmt.Errorf("invalid range bound")
+				}
+			}
+		}
+	}
+	if w.EFSearch < 0 || w.Oversample < 0 || w.Slop < 0 || w.K < 0 || w.K > maxOffset || w.Distance < 0 || w.LimitTerms < 0 || w.MinShouldMatch < 0 {
+		return fmt.Errorf("invalid query bounds")
+	}
+	if (w.Cursor != "" || w.AfterDocID != 0) && (w.Offset != 0 || len(w.Sort) > 0 || len(w.Facets) > 0) || w.Cursor != "" && w.AfterDocID != 0 {
+		return fmt.Errorf("incompatible cursor and paging options")
+	}
+	if w.AfterDocID != 0 && strings.EqualFold(w.Type, "vector") {
+		return fmt.Errorf("after_doc_id cannot page vector rankings")
+	}
+	for _, field := range w.Projection {
+		if _, ok := ix.cfg.Schema.Fields[field]; !ok {
+			return fmt.Errorf("unknown projection field %q", field)
+		}
+	}
+	for _, list := range [][]WireQuery{w.Must, w.Filter, w.MustNot, w.Should} {
+		for i := range list {
+			if err := list[i].validate(ix, depth+1); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+func resultResponse(res Result, latency time.Duration, verbose bool) map[string]any {
+	out := hitResponse(res.Hits, res.Total, latency, verbose)
+	if len(res.Facets) > 0 {
+		out["facets"] = res.Facets
+	}
+	if len(res.Profile) > 0 {
+		out["profile"] = res.Profile
+	}
+	if res.NextCursor != "" {
+		out["next_cursor"] = res.NextCursor
+	}
+	return out
 }

@@ -402,6 +402,9 @@ func (a *VectorANN) pruneNeighborsLocked(node uint32, ns []uint32) []uint32 {
 	}
 	return out
 }
+func annBetter(a, b annCandidate) bool {
+	return a.score > b.score || a.score == b.score && a.doc < b.doc
+}
 func insertTop(xs []annCandidate, c annCandidate, k int) []annCandidate {
 	if k <= 0 {
 		return xs
@@ -411,11 +414,11 @@ func insertTop(xs []annCandidate, c annCandidate, k int) []annCandidate {
 	}
 	min := 0
 	for i := 1; i < len(xs); i++ {
-		if xs[i].score < xs[min].score {
+		if annBetter(xs[min], xs[i]) {
 			min = i
 		}
 	}
-	if c.score > xs[min].score {
+	if annBetter(c, xs[min]) {
 		xs[min] = c
 	}
 	return xs
@@ -435,7 +438,7 @@ func worstScore(xs []annCandidate) float32 {
 func bestCandidate(xs []annCandidate) int {
 	b := 0
 	for i := 1; i < len(xs); i++ {
-		if xs[i].score > xs[b].score {
+		if annBetter(xs[i], xs[b]) {
 			b = i
 		}
 	}
@@ -445,7 +448,7 @@ func sortCandidatesDesc(xs []annCandidate) {
 	for i := 1; i < len(xs); i++ {
 		x := xs[i]
 		j := i - 1
-		for j >= 0 && xs[j].score < x.score {
+		for j >= 0 && annBetter(x, xs[j]) {
 			xs[j+1] = xs[j]
 			j--
 		}

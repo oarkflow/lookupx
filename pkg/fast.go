@@ -2,6 +2,9 @@ package pkg
 
 import (
 	"errors"
+	"fmt"
+	"math"
+	"os"
 )
 
 type FieldID uint16
@@ -38,9 +41,12 @@ func (ix *Index) elapsed(start int64) int64 {
 }
 
 type RowWriter struct {
-	ix  *Index
-	did DocID
-	err error
+	ix       *Index
+	did      DocID
+	err      error
+	staged   bool
+	callback bool
+	batch    *BatchWriter
 }
 
 func (ix *Index) UpsertFast(id string, fn func(*RowWriter)) error {
@@ -49,18 +55,29 @@ func (ix *Index) UpsertFast(id string, fn func(*RowWriter)) error {
 	}
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
-	did := ix.reserveDocLocked(id)
-	w := RowWriter{ix: ix, did: did}
+	w := ix.stageLocked(id)
+	w.callback = true
 	fn(&w)
-	if w.err != nil {
-		ix.deleted.Add(did)
-		ix.live.Remove(did)
-		ix.hasDeletes = true
-		if !ix.cfg.AppendOnly && ix.extToDoc[id] == did {
-			delete(ix.extToDoc, id)
-		}
+	return ix.commitStagedLocked()
+}
+
+func (ix *Index) stageLocked(id string) RowWriter {
+	ix.pending.Reset()
+	ix.pending.ID = id
+	ix.pendingErr = nil
+	if id == "" {
+		ix.pendingErr = errors.New("id required")
 	}
-	return w.err
+	return RowWriter{ix: ix, staged: true}
+}
+
+func (ix *Index) commitStagedLocked() error {
+	err := ix.pendingErr
+	if err == nil {
+		err = ix.applyRecordLocked(&ix.pending, true)
+	}
+	ix.pending.Reset()
+	return err
 }
 
 func (ix *Index) reserveDocLocked(id string) DocID {
@@ -92,6 +109,10 @@ func (w *RowWriter) Int(fid FieldID, value int64)                { w.number(fid,
 func (w *RowWriter) Float(fid FieldID, value float64)            { w.number(fid, value) }
 
 func (w *RowWriter) keyword(fid FieldID, value string, normalized bool) {
+	if w.staged {
+		w.ix.pending.AddKeyword(fid, value, normalized)
+		return
+	}
 	if w.err != nil || value == "" {
 		return
 	}
@@ -103,7 +124,7 @@ func (w *RowWriter) keyword(fid FieldID, value string, normalized bool) {
 		return
 	}
 	v := value
-	if !normalized {
+	if !normalized || sf.opt.Lowercase {
 		v = normalizeStringByKind(sf.special, value, sf.opt.Lowercase)
 	}
 	if v == "" {
@@ -111,7 +132,7 @@ func (w *RowWriter) keyword(fid FieldID, value string, normalized bool) {
 	}
 	sf.fi.exists.AddUnsafe(w.did)
 	if sf.stringsCol != nil {
-		w.ix.setStringColumnLocked(sf.name, w.did, v)
+		w.ix.setStringColumnLocked(sf.name, w.did, value)
 	}
 	if sf.opt.StoredOnly {
 		return
@@ -126,11 +147,7 @@ func (w *RowWriter) keyword(fid FieldID, value string, normalized bool) {
 		}
 	}
 	if sf.opt.Unique {
-		if old, exists := sf.fi.unique[v]; exists && !w.ix.deleted.Has(old) && old != w.did {
-			w.err = errors.New("unique constraint violation")
-			return
-		}
-		sf.fi.unique[v] = w.did
+		sf.fi.putUnique(v, w.did, sf.opt.Fuzzy)
 	} else {
 		addTerm(sf.fi, v, w.did, sf.opt.Fuzzy)
 	}
@@ -140,6 +157,10 @@ func (w *RowWriter) keyword(fid FieldID, value string, normalized bool) {
 }
 
 func (w *RowWriter) text(fid FieldID, value string, normalized bool) {
+	if w.staged {
+		w.ix.pending.AddText(fid, value, normalized)
+		return
+	}
 	if w.err != nil || value == "" {
 		return
 	}
@@ -151,7 +172,7 @@ func (w *RowWriter) text(fid FieldID, value string, normalized bool) {
 		return
 	}
 	v := value
-	if !normalized {
+	if !normalized || sf.opt.Lowercase {
 		v = normalizeStringByKind(sf.special, value, sf.opt.Lowercase)
 	}
 	if v == "" {
@@ -159,7 +180,7 @@ func (w *RowWriter) text(fid FieldID, value string, normalized bool) {
 	}
 	sf.fi.exists.AddUnsafe(w.did)
 	if sf.stringsCol != nil {
-		w.ix.setStringColumnLocked(sf.name, w.did, v)
+		w.ix.setStringColumnLocked(sf.name, w.did, value)
 	}
 	if sf.opt.StoredOnly {
 		return
@@ -185,6 +206,10 @@ func (w *RowWriter) text(fid FieldID, value string, normalized bool) {
 }
 
 func (w *RowWriter) number(fid FieldID, value float64) {
+	if w.staged {
+		w.ix.pending.AddNumber(fid, value)
+		return
+	}
 	if w.err != nil {
 		return
 	}
@@ -264,11 +289,11 @@ func (ix *Index) BatchUpsertFast(ids []string, build func(i int, w *RowWriter)) 
 		if id == "" {
 			return errors.New("id required")
 		}
-		did := ix.reserveDocLocked(id)
-		w := RowWriter{ix: ix, did: did}
+		w := ix.stageLocked(id)
+		w.callback = true
 		build(i, &w)
-		if w.err != nil {
-			return w.err
+		if err := ix.commitStagedLocked(); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -321,37 +346,53 @@ func (ix *Index) CountTermFast(fid FieldID, normalizedValue string) int {
 // BeginFast starts a zero-allocation typed row upsert. The caller must call Commit.
 func (ix *Index) BeginFast(id string) RowWriter {
 	ix.mu.Lock()
-	did := ix.reserveDocLocked(id)
-	return RowWriter{ix: ix, did: did}
+	return ix.stageLocked(id)
 }
 
 func (w *RowWriter) Commit() error {
-	if w.ix != nil {
-		w.ix.mu.Unlock()
-		w.ix = nil
+	if w.callback {
+		return errors.New("callback rows commit automatically")
 	}
+	if w.ix == nil {
+		return w.err
+	}
+	if w.batch != nil {
+		w.err = w.batch.finish()
+		w.ix = nil
+		return w.err
+	}
+	w.err = w.ix.commitStagedLocked()
+	w.ix.mu.Unlock()
+	w.ix = nil
 	return w.err
 }
 
 type BatchWriter struct {
-	ix  *Index
-	err error
+	ix     *Index
+	err    error
+	active bool
 }
 
 func (ix *Index) BeginBatchFast() BatchWriter { ix.mu.Lock(); return BatchWriter{ix: ix} }
+func (bw *BatchWriter) finish() error {
+	if bw.active {
+		bw.err = bw.ix.commitStagedLocked()
+		bw.active = false
+	}
+	return bw.err
+}
 func (bw *BatchWriter) Begin(id string) RowWriter {
-	if bw.err != nil || bw.ix == nil {
+	if bw.ix == nil || bw.finish() != nil {
 		return RowWriter{err: bw.err}
 	}
-	if id == "" {
-		bw.err = errors.New("id required")
-		return RowWriter{err: bw.err}
-	}
-	did := bw.ix.reserveDocLocked(id)
-	return RowWriter{ix: bw.ix, did: did}
+	bw.active = true
+	w := bw.ix.stageLocked(id)
+	w.batch = bw
+	return w
 }
 func (bw *BatchWriter) Commit() error {
 	if bw.ix != nil {
+		bw.finish()
 		bw.ix.mu.Unlock()
 		bw.ix = nil
 	}
@@ -394,101 +435,83 @@ func (w *RowWriter) TextHNormalized(h KeywordField, value string)    { w.textH(h
 func (w *RowWriter) FloatH(h NumericField, value float64)            { w.numberH(h, value) }
 func (w *RowWriter) IntH(h NumericField, value int64)                { w.numberH(h, float64(value)) }
 
+func (w *RowWriter) validHandle(sf *schemaField) bool {
+	if w.ix == nil {
+		return false
+	}
+	if sf == nil || w.ix.fieldByID(sf.id) != sf {
+		w.ix.pendingErr = errors.New("invalid field handle")
+		return false
+	}
+	return true
+}
 func (w *RowWriter) keywordH(h KeywordField, value string, normalized bool) {
-	if w.err != nil || h.sf == nil || value == "" {
-		return
-	}
-	v := value
-	if !normalized {
-		v = normalizeStringByKind(h.sf.special, value, h.sf.opt.Lowercase)
-	}
-	if v == "" {
-		return
-	}
-	h.sf.fi.exists.AddUnsafe(w.did)
-	if h.col != nil {
-		w.ix.setStringColumnLocked(h.sf.name, w.did, v)
-	}
-	if h.sf.special == specialIP {
-		if ip, ok := parseIPv4(v); ok {
-			if w.ix.ip4[h.sf.name] == nil {
-				w.ix.ip4[h.sf.name] = make(map[DocID]uint32, w.ix.cfg.InitialCapacity)
-			}
-			w.ix.ip4[h.sf.name][w.did] = ip
-			w.ix.ip4Dirty[h.sf.name] = true
-		}
-	}
-	if h.sf.opt.Unique {
-		if old, exists := h.sf.fi.unique[v]; exists && !w.ix.deleted.Has(old) && old != w.did {
-			w.err = errors.New("unique constraint violation")
-			return
-		}
-		h.sf.fi.unique[v] = w.did
-	} else {
-		addTerm(h.sf.fi, v, w.did, h.sf.opt.Fuzzy)
-	}
-	if !h.sf.noDerived {
-		w.ix.indexDerivedLocked(h.sf.fi, h.sf.opt, v, w.did)
+	if w.validHandle(h.sf) {
+		w.keyword(h.sf.id, value, normalized)
 	}
 }
 func (w *RowWriter) textH(h KeywordField, value string, normalized bool) {
-	if w.err != nil || h.sf == nil || value == "" {
-		return
-	}
-	v := value
-	if !normalized {
-		v = normalizeStringByKind(h.sf.special, value, h.sf.opt.Lowercase)
-	}
-	if v == "" {
-		return
-	}
-	h.sf.fi.exists.AddUnsafe(w.did)
-	if h.col != nil {
-		w.ix.setStringColumnLocked(h.sf.name, w.did, v)
-	}
-	if h.sf.analyzeFn != nil && hasNoSynonyms() {
-		w.ix.tokens = h.sf.analyzeFn(v, w.ix.tokens)
-	} else {
-		w.ix.tokens = analyzeWith(h.sf.opt, v, w.ix.tokens)
-	}
-	for pos, t := range w.ix.tokens {
-		addTerm(h.sf.fi, t, w.did, h.sf.opt.Fuzzy)
-		if h.sf.opt.Phrase {
-			addPos(h.sf.fi, t, w.did, uint32(pos))
-		}
-		if !h.sf.noDerived {
-			w.ix.indexDerivedLocked(h.sf.fi, h.sf.opt, t, w.did)
-		}
-	}
-	if h.sf.opt.Phrase {
-		addPhrases(h.sf.fi, w.ix.tokens, w.did)
+	if w.validHandle(h.sf) {
+		w.text(h.sf.id, value, normalized)
 	}
 }
 func (w *RowWriter) numberH(h NumericField, value float64) {
-	if w.err != nil || h.sf == nil {
-		return
-	}
-	h.sf.fi.exists.AddUnsafe(w.did)
-	if int(w.did) < len(h.vals) {
-		h.vals[w.did] = value
-		if h.exists != nil {
-			h.exists.Add(w.did)
-		}
-		w.ix.numDirty[h.name] = true
-	} else {
-		w.ix.setNumericLocked(h.name, w.did, value)
-	}
-	if h.sf.opt.TTLField {
-		w.ix.expires[w.did] = int64(value)
+	if w.validHandle(h.sf) {
+		w.number(h.sf.id, value)
 	}
 }
 
 func (ix *Index) UpsertKeywordNumericFast(id string, skuH, tenantH KeywordField, priceH NumericField, sku, tenant string, price float64) error {
-	w := ix.BeginFast(id)
-	w.KeywordHNormalized(skuH, sku)
-	w.KeywordHNormalized(tenantH, tenant)
-	w.FloatH(priceH, price)
-	return w.Commit()
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	if err := ix.validateLookupHandles(skuH, tenantH, priceH); err != nil {
+		return err
+	}
+	return ix.lookupRowLocked(id, skuH.sf, tenantH.sf, priceH.sf, sku, tenant, price)
+}
+
+func (ix *Index) validateLookupHandles(key, group KeywordField, price NumericField) error {
+	if ix.closed {
+		return os.ErrClosed
+	}
+	if key.sf == nil || group.sf == nil || price.sf == nil || key.sf == group.sf ||
+		ix.fieldByID(key.sf.id) != key.sf || ix.fieldByID(group.sf.id) != group.sf || ix.fieldByID(price.sf.id) != price.sf ||
+		key.sf.opt.Kind != FieldKeyword || group.sf.opt.Kind != FieldKeyword || (price.sf.opt.Kind != FieldFloat && price.sf.opt.Kind != FieldInt) {
+		return errors.New("invalid keyword/numeric field handles")
+	}
+	return nil
+}
+
+// A fixed-shape row needs no staging when all fallible checks can run up front.
+// Use the general writer whenever a source copy, WAL or composite is needed.
+func (ix *Index) lookupRowLocked(id string, key, group, priceField *schemaField, sku, tenant string, price float64) error {
+	_, extra := extraIndexes.Load(ix)
+	if ix.wal != nil || !ix.cfg.DisableSource || extra || group.opt.Unique || !key.opt.Unique || key.opt.StoredOnly || !key.noDerived || key.special != specialNone {
+		w := ix.stageLocked(id)
+		w.KeywordNormalized(key.id, sku)
+		w.KeywordNormalized(group.id, tenant)
+		w.Float(priceField.id, price)
+		return ix.commitStagedLocked()
+	}
+	if id == "" || math.IsNaN(price) || math.IsInf(price, 0) {
+		return errors.New("invalid id or price")
+	}
+	value := normalize(sku, key.opt.Lowercase)
+	if old := key.fi.unique[value]; old != 0 && !ix.isDeletedOrExpiredLocked(old) && (ix.cfg.AppendOnly || ix.externalID(old) != id) {
+		return fmt.Errorf("unique constraint violation on %s", key.name)
+	}
+	did := ix.reserveDocLocked(id)
+	if value != "" {
+		key.fi.exists.AddUnsafe(did)
+		key.fi.putUnique(value, did, key.opt.Fuzzy)
+		if key.stringsCol != nil {
+			ix.setStringColumnLocked(key.name, did, sku)
+		}
+	}
+	w := RowWriter{ix: ix, did: did}
+	w.KeywordNormalized(group.id, tenant)
+	w.Float(priceField.id, price)
+	return nil
 }
 
 type VectorField struct {
@@ -506,32 +529,16 @@ func (ix *Index) VectorField(name string) VectorField {
 }
 
 func (w *RowWriter) VectorH(h VectorField, value []float64) {
-	if w.err != nil || h.sf == nil {
-		return
+	if w.validHandle(h.sf) {
+		w.ix.pending.Values = append(w.ix.pending.Values, SourceValue{Field: h.sf.id, Kind: ValueVector, Vector: value})
 	}
-	if len(value) == 0 {
-		w.err = errors.New("vector value must not be empty")
-		return
-	}
-	if h.sf.opt.Dim > 0 && len(value) != h.sf.opt.Dim {
-		w.err = errors.New("vector dimension mismatch")
-		return
-	}
-	for _, x := range value {
-		if x != x {
-			w.err = errors.New("vector contains NaN")
-			return
-		}
-	}
-	h.sf.fi.exists.AddUnsafe(w.did)
-	w.ix.addVectorLocked(h.name, w.did, value)
 }
 
 func (ix *Index) addVectorLocked(field string, did DocID, vec []float64) {
 	if ix.vectors[field] == nil {
 		ix.vectors[field] = make(map[DocID][]float64, ix.cfg.InitialCapacity)
 	}
-	ix.vectors[field][did] = vec
+	ix.vectors[field][did] = append([]float64(nil), vec...)
 	ann := ix.anns[field]
 	if ann == nil {
 		dim := len(vec)
@@ -553,116 +560,20 @@ func (ix *Index) BatchUpsertKeywordNumericFast(ids, skus []string, skuH, tenantH
 	if len(ids) != len(skus) || (prices != nil && len(prices) != len(ids)) {
 		return errors.New("ids/skus/prices length mismatch")
 	}
-	if skuH.sf == nil || tenantH.sf == nil || priceH.sf == nil {
-		return errors.New("invalid field handle")
-	}
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
-
-	// For the common low-cardinality tenant batch, promote to / reuse one bitmap
-	// once, then use AddUnsafe/Add instead of repeating map lookups per row.
-	var tenantBM *Bitmap
-	if tenant != "" {
-		tfi := tenantH.sf.fi
-		if tfi.terms[tenant] != nil {
-			tenantBM = tfi.terms[tenant]
-		} else {
-			tenantBM = NewBitmapCap(tfi.capHint)
-			if prev := tfi.termOne[tenant]; prev != 0 {
-				tenantBM.Add(prev)
-				delete(tfi.termOne, tenant)
-			} else {
-				tfi.fuzzyTerms[tenant[0]] = append(tfi.fuzzyTerms[tenant[0]], tenant)
-			}
-			tfi.terms[tenant] = tenantBM
-		}
+	if err := ix.validateLookupHandles(skuH, tenantH, priceH); err != nil {
+		return err
 	}
-	priceVals := priceH.vals
-	priceExists := priceH.exists
-	priceDenseDirect := len(priceVals) > 0
+
 	for i, id := range ids {
-		if id == "" {
-			return errors.New("id required")
-		}
-		if !ix.cfg.AppendOnly {
-			if old, ok := ix.extToDoc[id]; ok {
-				ix.deleted.Add(old)
-				ix.live.Remove(old)
-				ix.hasDeletes = true
-			}
-		}
-		did := ix.nextDocID
-		ix.nextDocID++
-		if !ix.cfg.AppendOnly {
-			ix.extToDoc[id] = did
-		}
-		ix.docToExt = append(ix.docToExt, id)
-		ix.docs = append(ix.docs, nil)
-		if int(did>>6) < len(ix.live.words) {
-			ix.live.AddUnsafe(did)
-		} else {
-			ix.live.Add(did)
-		}
-		// unique sku
-		sku := skus[i]
-		if sku != "" {
-			fi := skuH.sf.fi
-			if int(did>>6) < len(fi.exists.words) {
-				fi.exists.AddUnsafe(did)
-			} else {
-				fi.exists.Add(did)
-			}
-			if old, exists := fi.unique[sku]; exists && !ix.deleted.Has(old) && old != did {
-				return errors.New("unique constraint violation")
-			}
-			fi.unique[sku] = did
-			if skuH.sf.opt.Prefix {
-				indexPrefixesASCII(fi, sku, did, skuH.sf.fi.capHint)
-			}
-		}
-		if tenantBM != nil {
-			fi := tenantH.sf.fi
-			if int(did>>6) < len(fi.exists.words) {
-				fi.exists.AddUnsafe(did)
-			} else {
-				fi.exists.Add(did)
-			}
-			if int(did>>6) < len(tenantBM.words) {
-				tenantBM.AddUnsafe(did)
-			} else {
-				tenantBM.Add(did)
-			}
-		}
-		if int(did>>6) < len(priceH.sf.fi.exists.words) {
-			priceH.sf.fi.exists.AddUnsafe(did)
-		} else {
-			priceH.sf.fi.exists.Add(did)
-		}
 		price := float64(i)
 		if prices != nil {
 			price = prices[i]
 		}
-		if priceDenseDirect && int(did) < len(priceVals) {
-			priceVals[did] = price
-			if priceExists != nil {
-				if int(did>>6) < len(priceExists.words) {
-					priceExists.AddUnsafe(did)
-				} else {
-					priceExists.Add(did)
-				}
-			}
-		} else {
-			ix.setNumericLocked(priceH.name, did, price)
+		if err := ix.lookupRowLocked(id, skuH.sf, tenantH.sf, priceH.sf, skus[i], tenant, price); err != nil {
+			return err
 		}
 	}
-	ix.numDirty[priceH.name] = true
 	return nil
-}
-
-func indexPrefixesASCII(fi *fieldIndex, s string, did DocID, capHint DocID) {
-	// Prefix indexing is byte-based for ASCII-normalized lookup keys such as sku,
-	// email, domain and IDs. Non-ASCII callers should use the generic analyzer path.
-	for i := 1; i <= len(s); i++ {
-		addPosting(fi.prefix, fi.prefixOne, s[:i], did, capHint)
-	}
 }

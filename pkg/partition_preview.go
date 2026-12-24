@@ -29,9 +29,7 @@ type partitionPreview struct {
 
 // A bounded browse page is independent of the search dictionaries. Saving only
 // the first few records keeps a cold default page cheap even for large indexes.
-func (ix *Index) writePartitionPreview(path string, generation uint64) error {
-	ix.mu.RLock()
-	defer ix.mu.RUnlock()
+func (ix *Index) writePartitionPreviewLocked(path string, generation uint64) error {
 	if ix.hasTTL {
 		return nil
 	}

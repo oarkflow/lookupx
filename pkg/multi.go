@@ -57,6 +57,7 @@ type ManagedIndex struct {
 // MultiIndexManager owns multiple live indexes and can atomically reload any
 // single index without stopping searches on other indexes.
 type MultiIndexManager struct {
+	builds  sync.Map
 	mu      sync.RWMutex
 	indexes map[string]*ManagedIndex
 }
@@ -230,8 +231,12 @@ func (m *MultiIndexManager) Remove(id string) bool {
 func (m *MultiIndexManager) Managed(id string) (*ManagedIndex, bool) {
 	m.mu.RLock()
 	mi := m.indexes[cleanIndexID(id)]
-	m.mu.RUnlock()
-	return mi, mi != nil
+	defer m.mu.RUnlock()
+	if mi == nil {
+		return nil, false
+	}
+	snapshot := *mi
+	return &snapshot, true
 }
 
 // SetBuildProgress updates a background builder's progress without replacing
@@ -417,7 +422,6 @@ func (m *MultiIndexManager) ReloadWithConfig(ctx context.Context, id string, cfg
 		return stats, fmt.Errorf("index %q changed while reload was running", id)
 	}
 	if err == nil {
-		ix.cfg = cfg
 		m.indexes[id] = &ManagedIndex{ID: id, Index: ix, Config: cfg, Source: factory, Bulk: opt, Latency: lat, Progress: BulkProgress{SourceName: opt.Name, Seen: stats.Seen, Indexed: stats.Indexed, Skipped: stats.Skipped, LastSeq: stats.LastSeq, StartedAt: old.Progress.StartedAt, Took: took}, Generation: old.Generation + 1}
 	} else if exposePartial {
 		active.Reloading = false

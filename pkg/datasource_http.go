@@ -252,7 +252,7 @@ func (c *httpCursor) fetchPage() ([]map[string]any, error) {
 	}
 }
 
-func (c *httpCursor) Err() error { return c.err }
+func (c *httpCursor) Err() error   { return c.err }
 func (c *httpCursor) Close() error { return nil }
 
 func coerceMapList(list []any) ([]map[string]any, error) {

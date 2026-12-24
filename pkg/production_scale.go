@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/gob"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -56,14 +58,13 @@ func (ix *Index) Freeze() error {
 		return errors.New("nil index")
 	}
 	ix.mu.RLock()
-	// Trigger lazy sorted columns while read lock is held enough to see schema.
-	ix.mu.RUnlock()
+	defer ix.mu.RUnlock()
 	ex := extras(ix)
 	ex.mu.Lock()
 	defer ex.mu.Unlock()
-	if ex.composite == nil {
+	if ex.composite == nil && ix.fields["term"] != nil && ix.fields["group_id"] != nil && ix.fields["date_key"] != nil {
 		ex.composite = NewTupleCompositeIndex()
-		if err := ex.composite.BuildFromIndex(ix); err != nil {
+		if err := ex.composite.buildLocked(ix); err != nil {
 			return err
 		}
 	}
@@ -106,7 +107,7 @@ type TupleCompositeIndex struct {
 }
 
 func NewTupleCompositeIndex() *TupleCompositeIndex {
-	return &TupleCompositeIndex{terms: make(map[string]uint32, 1<<16), revTerms: []string{""}, sources: map[string]uint16{"": 0}, revSource: []string{""}, postings: make(map[TupleKey]*Bitmap, 1<<16), singles: make(map[TupleKey]DocID, 1<<16)}
+	return &TupleCompositeIndex{terms: make(map[string]uint32), revTerms: []string{""}, sources: map[string]uint16{"": 0}, revSource: []string{""}, postings: make(map[TupleKey]*Bitmap), singles: make(map[TupleKey]DocID)}
 }
 
 func (c *TupleCompositeIndex) internTermLocked(term string) uint32 {
@@ -219,6 +220,9 @@ func (c *TupleCompositeIndex) BuildFromIndex(ix *Index) error {
 	// composite index directly and are much faster for 100M+ rows.
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
+	return c.buildLocked(ix)
+}
+func (c *TupleCompositeIndex) buildLocked(ix *Index) error {
 	termFI := ix.fields["term"]
 	workFI := ix.fields["group_id"]
 	date_keyFI := ix.fields["date_key"]
@@ -387,6 +391,7 @@ type PersistentStore interface {
 type FileSegmentStore struct{ Root string }
 
 type PersistentManifest struct {
+	Checksum   string            `json:"checksum,omitempty"`
 	IndexID    string            `json:"index_id"`
 	Generation uint64            `json:"generation"`
 	CreatedAt  time.Time         `json:"created_at"`
@@ -421,7 +426,12 @@ func (s FileSegmentStore) SaveIndex(ctx context.Context, indexID string, ix *Ind
 	if err != nil {
 		return PersistentManifest{}, err
 	}
-	if err = ix.encodePersistent(f); err == nil {
+	digest := sha256.New()
+	ix.mu.RLock()
+	docs := ix.countLiveLocked(ix.live)
+	err = ix.encodePersistentLocked(io.MultiWriter(f, digest))
+	ix.mu.RUnlock()
+	if err == nil {
 		err = f.Sync()
 		if err == nil {
 			err = f.Close()
@@ -437,16 +447,27 @@ func (s FileSegmentStore) SaveIndex(ctx context.Context, indexID string, ix *Ind
 	if err = os.Rename(dataPath+".tmp", dataPath); err != nil {
 		return PersistentManifest{}, err
 	}
-	man := PersistentManifest{IndexID: cleanIndexID(indexID), Generation: gen, CreatedAt: time.Now().UTC(), Docs: uint64(ix.Stats().LiveDocs), Path: genDir, Frozen: ix.IsFrozen(), Format: "lookupx-gob-segment-v3-gzip-no-ext-map"}
-	mb, _ := json.MarshalIndent(man, "", "  ")
-	if err = os.WriteFile(filepath.Join(genDir, "manifest.json"), mb, 0644); err != nil {
+	man := PersistentManifest{Checksum: hex.EncodeToString(digest.Sum(nil)), IndexID: cleanIndexID(indexID), Generation: gen, CreatedAt: time.Now().UTC(), Docs: uint64(docs), Path: genDir, Frozen: ix.IsFrozen(), Format: "lookupx-gob-segment-v3-gzip-no-ext-map"}
+	mb, err := json.MarshalIndent(man, "", "  ")
+	if err != nil {
 		return PersistentManifest{}, err
 	}
-	current := filepath.Join(base, "CURRENT")
-	if err = os.WriteFile(current+".tmp", []byte(fmt.Sprintf("generation-%020d", gen)), 0644); err != nil {
+	if err = writeSyncedFile(filepath.Join(genDir, "manifest.json"), mb, 0644); err != nil {
 		return PersistentManifest{}, err
 	}
-	if err = os.Rename(current+".tmp", current); err != nil {
+	if err = syncDir(genDir); err != nil {
+		return PersistentManifest{}, err
+	}
+	if err = syncDir(base); err != nil {
+		return PersistentManifest{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return PersistentManifest{}, err
+	}
+	if err := verifyPayload(man); err != nil {
+		return PersistentManifest{}, err
+	}
+	if err = replaceCurrentPointer(base, filepath.Base(genDir)); err != nil {
 		return PersistentManifest{}, err
 	}
 	return man, syncDir(base)
@@ -464,6 +485,10 @@ func (s FileSegmentStore) LoadIndex(ctx context.Context, indexID string, cfg Con
 	}
 	var man PersistentManifest
 	if err = json.Unmarshal(mb, &man); err != nil {
+		return nil, man, err
+	}
+	man.Path = genDir
+	if err := verifyPayload(man); err != nil {
 		return nil, man, err
 	}
 	f, err := os.Open(filepath.Join(genDir, "index.gob"))
@@ -577,7 +602,11 @@ type compositeDump struct {
 func (ix *Index) persistentDump() (*persistentDump, error) {
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
+	return ix.persistentDumpLocked()
+}
+func (ix *Index) persistentDumpLocked() (*persistentDump, error) {
 	cfg := ix.cfg
+	cfg.APIKeys = nil
 	cfg.Clock = nil
 	cfg.EnableWAL = false
 	cfg.WALPath = ""
@@ -589,7 +618,14 @@ func (ix *Index) persistentDump() (*persistentDump, error) {
 		d.Docs = append([]Document(nil), ix.docs...)
 	}
 	for name, fi := range ix.fields {
-		d.Fields[name] = fieldDump{Terms: dumpBitmapMap(fi.terms), TermOne: copyMapStringDoc(fi.termOne), Prefix: dumpBitmapMap(fi.prefix), PrefixOne: copyMapStringDoc(fi.prefixOne), Suffix: dumpBitmapMap(fi.suffix), SuffixOne: copyMapStringDoc(fi.suffixOne), Ngram: dumpBitmapMap(fi.ngram), NgramOne: copyMapStringDoc(fi.ngramOne), Unique: copyMapStringDoc(fi.unique), Exists: fi.exists.Words(ix.nextDocID), DocLengths: append([]uint32(nil), fi.docLengths...), TotalTokens: fi.totalTokens, Positions: copyPositions(fi.positions), ExtraTF: copyExtraTF(fi.extraTF)}
+		if ix.cfg.Schema.Fields[name].IndexAlias != "" {
+			continue
+		}
+		terms, ts := copyBitmapMap(fi.terms)
+		prefix, ps := copyBitmapMap(fi.prefix)
+		suffix, ss := copyBitmapMap(fi.suffix)
+		ngram, ns := copyBitmapMap(fi.ngram)
+		d.Fields[name] = fieldDump{Terms: terms, TermsSparse: ts, TermOne: copyMapStringDoc(fi.termOne), Prefix: prefix, PrefixSparse: ps, PrefixOne: copyMapStringDoc(fi.prefixOne), Suffix: suffix, SuffixSparse: ss, SuffixOne: copyMapStringDoc(fi.suffixOne), Ngram: ngram, NgramSparse: ns, NgramOne: copyMapStringDoc(fi.ngramOne), Unique: copyMapStringDoc(fi.unique), Exists: fi.exists.Words(ix.nextDocID), DocLengths: append([]uint32(nil), fi.docLengths...), TotalTokens: fi.totalTokens, Positions: copyPositions(fi.positions), ExtraTF: copyExtraTF(fi.extraTF)}
 	}
 	for k, v := range ix.numericDense {
 		d.NumericDense[k] = append([]float64(nil), v...)
@@ -639,7 +675,12 @@ func (ix *Index) persistentDump() (*persistentDump, error) {
 // the multi-gigabyte duplicate snapshot that a deep copy would create. Writers
 // pause until encoding finishes so the on-disk generation remains consistent.
 func (ix *Index) encodePersistent(w io.Writer) error {
-	return ix.writePersistentView(func(d *persistentDump) error {
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	return ix.encodePersistentLocked(w)
+}
+func (ix *Index) encodePersistentLocked(w io.Writer) error {
+	return ix.writePersistentViewLocked(func(d *persistentDump) error {
 		compressed, err := gzip.NewWriterLevel(w, gzip.BestSpeed)
 		if err != nil {
 			return err
@@ -652,10 +693,9 @@ func (ix *Index) encodePersistent(w io.Writer) error {
 	})
 }
 
-func (ix *Index) writePersistentView(write func(*persistentDump) error) error {
-	ix.mu.RLock()
-	defer ix.mu.RUnlock()
+func (ix *Index) writePersistentViewLocked(write func(*persistentDump) error) error {
 	cfg := ix.cfg
+	cfg.APIKeys = nil
 	cfg.Clock, cfg.EnableWAL, cfg.WALPath = nil, false, ""
 	d := &persistentDump{
 		// DocToExt already contains every external ID in DocID order. Omitting
@@ -777,9 +817,48 @@ func (ix *Index) restorePersistentDump(d *persistentDump) error {
 			fi.totalTokens = fd.TotalTokens
 			fi.positions = fd.Positions
 			fi.extraTF = fd.ExtraTF
+			if fi.extraTF == nil {
+				fi.extraTF = map[string]map[DocID]uint16{}
+			}
+			if fi.positions == nil {
+				fi.positions = map[string]map[DocID][]uint32{}
+			}
+			fi.termKeys = nil
+			fi.patternCache = nil
+			fi.patternCacheOrder = nil
+			fi.patternCacheBytes = 0
+			fi.fuzzyTerms = map[int][]string{}
+			if ix.cfg.Schema.Fields[name].Fuzzy {
+				for term := range fi.terms {
+					fi.addFuzzyTerm(term)
+				}
+				for term := range fi.termOne {
+					fi.addFuzzyTerm(term)
+				}
+				for term := range fi.unique {
+					fi.addFuzzyTerm(term)
+				}
+			}
+			// The portable dump stores positions, not the optional short-phrase accelerator.
+			fi.phrases = nil
+			fi.phraseOne = nil
+
 		}
 	}
+	ix.numSorted = map[string][]numPair{}
+	ix.ip4Sorted = map[string][]ipPair{}
 	ix.numericDense = d.NumericDense
+	for field := range ix.numeric {
+		col := make(map[DocID]float64)
+		ex := &Bitmap{words: d.NumericExists[field]}
+		ex.Each(func(id DocID) bool {
+			if int(id) < len(d.NumericDense[field]) {
+				col[id] = d.NumericDense[field][id]
+			}
+			return true
+		})
+		ix.numeric[field] = col
+	}
 	ix.numericExists = map[string]*Bitmap{}
 	for k, v := range d.NumericExists {
 		ix.numericExists[k] = &Bitmap{words: v}
@@ -816,6 +895,12 @@ func (ix *Index) restorePersistentDump(d *persistentDump) error {
 		sf.stringsCol = ix.strings[sf.name]
 	}
 	ix.ip4 = d.IP4
+	for field := range ix.ip4 {
+		ix.ip4Dirty[field] = true
+	}
+	for field := range ix.numericDense {
+		ix.numDirty[field] = true
+	}
 	ix.vectors = d.Vectors
 	ix.anns = map[string]*VectorANN{}
 	for k, v := range d.Vectors {
@@ -867,14 +952,15 @@ func copyExtraTF(in map[string]map[DocID]uint16) map[string]map[DocID]uint16 {
 	}
 	return out
 }
-func dumpBitmapMap(in map[string]*Bitmap) map[string][]uint64 {
-	out := map[string][]uint64{}
-	for k, b := range in {
-		if b != nil {
-			out[k] = b.Words(0)
-		}
+func copyBitmapMap(in map[string]*Bitmap) (map[string][]uint64, map[string][]DocID) {
+	dense, sparse := bitmapMapView(in)
+	for key, words := range dense {
+		dense[key] = append([]uint64(nil), words...)
 	}
-	return out
+	for key, ids := range sparse {
+		sparse[key] = append([]DocID(nil), ids...)
+	}
+	return dense, sparse
 }
 func loadBitmapMap(in map[string][]uint64) map[string]*Bitmap {
 	out := map[string]*Bitmap{}

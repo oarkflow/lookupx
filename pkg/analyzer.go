@@ -144,10 +144,25 @@ func levenshtein(a, b string, max int) int {
 	if len(b) == 0 {
 		return len(a)
 	}
-	if max >= 0 && abs(len(a)-len(b)) > max {
-		return max + 1
-	}
 	if len(a) <= 255 && len(b) <= 255 && isASCII(a) && isASCII(b) {
+		if max >= 0 && abs(len(a)-len(b)) > max {
+			return max + 1
+		}
+		if max == 1 {
+			if len(a) > len(b) {
+				a, b = b, a
+			}
+			for i := 0; i < len(a); i++ {
+				if a[i] == b[i] {
+					continue
+				}
+				if a[i+1-(len(b)-len(a)):] == b[i+1:] {
+					return 1
+				}
+				return 2
+			}
+			return len(b) - len(a)
+		}
 		var prev, cur [256]int
 		for j := 0; j <= len(b); j++ {
 			prev[j] = j
@@ -164,6 +179,9 @@ func levenshtein(a, b string, max int) int {
 				hi = i + max
 				if hi > len(b) {
 					hi = len(b)
+				}
+				if hi < len(b) {
+					cur[hi+1] = max + 1
 				}
 				if lo > 1 {
 					cur[lo-1] = max + 1

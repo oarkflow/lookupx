@@ -143,7 +143,7 @@ func schemaFieldsWire(fields map[string]FieldOptions) map[string]any {
 			"kind": int(o.Kind), "kind_name": fieldKindName(o),
 			"indexed": o.Indexed, "lookup": o.Lookup, "term_search": o.TermSearch, "prefix": o.Prefix,
 			"sortable": o.Sortable, "facetable": o.Facetable, "lowercase": o.Lowercase,
-			"min_prefix": o.MinPrefix, "max_prefix": o.MaxPrefix,
+			"suffix": o.Suffix, "ngram": o.Ngram, "min_gram": o.MinGram, "max_gram": o.MaxGram, "fuzzy": o.Fuzzy, "phrase": o.Phrase, "analyzer": o.Analyzer, "unique": o.Unique, "min_prefix": o.MinPrefix, "max_prefix": o.MaxPrefix,
 		}
 		if o.TimeFormat != "" {
 			out[name].(map[string]any)["time_format"] = o.TimeFormat

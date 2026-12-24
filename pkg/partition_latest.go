@@ -1,8 +1,7 @@
 package pkg
 
 import (
-	"context"
-	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -10,11 +9,17 @@ import (
 // each partition applies its page limit. Merging partition-local top hits can
 // otherwise return an older date, or omit a group's true latest record.
 type partitionLatestQuery struct {
-	rule   latestPerGroupQuery
-	maxima map[string]float64
+	rule    latestPerGroupQuery
+	maxima  *groupMaxima
+	matches *Bitmap
 }
 
 func latestGroupKey(ix *Index, fields []string, id DocID) (string, bool) {
+	if len(fields) == 1 {
+		field := fields[0]
+		raw, ok := ix.stringValue(field, id)
+		return normalize(raw, ix.cfg.Schema.Fields[field].Lowercase), ok
+	}
 	var b strings.Builder
 	for _, field := range fields {
 		if int(id) >= ix.stringColumnLen(field) {
@@ -22,13 +27,17 @@ func latestGroupKey(ix *Index, fields []string, id DocID) (string, bool) {
 		}
 		raw, _ := ix.stringValue(field, id)
 		value := normalize(raw, ix.cfg.Schema.Fields[field].Lowercase)
-		fmt.Fprintf(&b, "%d:", len(value))
+		b.WriteString(strconv.Itoa(len(value)))
+		b.WriteByte(58)
 		b.WriteString(value)
 	}
 	return b.String(), true
 }
 func (q partitionLatestQuery) eval(ix *Index) *Bitmap {
-	candidates := q.rule.Candidate.eval(ix)
+	candidates := q.matches
+	if candidates == nil {
+		candidates = q.rule.Candidate.eval(ix)
+	}
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
 	dates, exists := ix.numericDense[q.rule.DateField], ix.numericExists[q.rule.DateField]
@@ -38,7 +47,7 @@ func (q partitionLatestQuery) eval(ix *Index) *Bitmap {
 			return true
 		}
 		if key, ok := latestGroupKey(ix, q.rule.GroupBy, id); ok {
-			if max, found := q.maxima[key]; found && dates[id] == max {
+			if index, found := q.maxima.ids[key]; found && dates[id] == q.maxima.dates[index] {
 				out.Add(id)
 			}
 		}
@@ -46,41 +55,40 @@ func (q partitionLatestQuery) eval(ix *Index) *Bitmap {
 	})
 	return out
 }
-func preparePartitionLatest(ctx context.Context, store PersistentStore, manifests []PersistentManifest, cfg Config, rule latestPerGroupQuery, signature [32]byte) (Query, error) {
-	maxima := make(map[string]float64)
-	for _, man := range manifests {
-		select {
-		case partitionSearchSlots <- struct{}{}:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-		ix, release, err := servingPartitions.acquire(ctx, store, man, cfg, signature)
-		if err != nil {
-			<-partitionSearchSlots
-			return nil, err
-		}
-		candidates := rule.Candidate.eval(ix)
-		ix.mu.RLock()
-		dates, exists := ix.numericDense[rule.DateField], ix.numericExists[rule.DateField]
-		candidates.Each(func(id DocID) bool {
-			if id == 0 || int(id) >= len(dates) || exists == nil || !exists.Has(id) || ix.isDeletedOrExpiredLocked(id) {
-				return true
-			}
-			key, ok := latestGroupKey(ix, rule.GroupBy, id)
-			if !ok {
-				return true
-			}
-			if current, ok := maxima[key]; !ok || dates[id] > current {
-				maxima[key] = dates[id]
-			}
+func (q partitionLatestQuery) accumulate(ix *Index) *Bitmap {
+	candidates := q.rule.Candidate.eval(ix)
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	dates, exists := ix.numericDense[q.rule.DateField], ix.numericExists[q.rule.DateField]
+	candidates.Each(func(id DocID) bool {
+		if int(id) >= len(dates) || !exists.Has(id) || ix.isDeletedOrExpiredLocked(id) {
 			return true
-		})
-		ix.mu.RUnlock()
-		release()
-		<-partitionSearchSlots
-		if err := ctx.Err(); err != nil {
-			return nil, err
 		}
+		key, ok := latestGroupKey(ix, q.rule.GroupBy, id)
+		if !ok {
+			return true
+		}
+		q.maxima.record(key, dates[id])
+		return true
+	})
+	return candidates
+}
+
+// Only distinct keys cross the lease boundary. A builder appends to
+// immutable string prefixes so each distinct key need not allocate separately.
+type groupMaxima struct {
+	ids   map[string]int
+	dates []float64
+	keys  strings.Builder
+}
+
+func (g *groupMaxima) record(key string, date float64) {
+	if n, ok := g.ids[key]; ok {
+		g.dates[n] = max(g.dates[n], date)
+		return
 	}
-	return partitionLatestQuery{rule: rule, maxima: maxima}, nil
+	offset := g.keys.Len()
+	g.keys.WriteString(key)
+	g.ids[g.keys.String()[offset:]] = len(g.dates)
+	g.dates = append(g.dates, date)
 }

@@ -81,7 +81,7 @@ func RegisterSynonym(term string, expansions ...string) {
 	analyzerMu.Lock()
 	synonyms[strings.ToLower(term)] = expansions
 	analyzerMu.Unlock()
-	noSynonyms = 0
+	atomic.StoreInt32(&noSynonyms, 0)
 }
 
 func init() {
@@ -312,7 +312,7 @@ func (ix *Index) phraseBitmap(field, value string, slop int) *Bitmap {
 		ix.mu.RUnlock()
 		return NewBitmap()
 	}
-	if slop == 0 && len(terms) >= 2 && len(terms) <= 4 && opt.Phrase {
+	if slop == 0 && len(terms) >= 2 && len(terms) <= 4 && opt.Phrase && fi.phrases != nil {
 		key := strings.Join(terms, "\x1f")
 		if did := fi.phraseOne[key]; did != 0 && !ix.deleted.Has(did) {
 			b := NewBitmapCap(ix.nextDocID)
@@ -321,6 +321,7 @@ func (ix *Index) phraseBitmap(field, value string, slop int) *Bitmap {
 			return b
 		}
 		if b := fi.phrases[key]; b != nil {
+			b = b.Clone()
 			ix.mu.RUnlock()
 			return b
 		}
@@ -345,7 +346,7 @@ func (ix *Index) phraseBitmap(field, value string, slop int) *Bitmap {
 		if i == best {
 			continue
 		}
-		bm.AndInPlace(postingBitmap(fi.terms, fi.termOne, t, ix.nextDocID))
+		bm = bm.AndInPlace(postingBitmap(fi.terms, fi.termOne, t, ix.nextDocID))
 		if bm.Empty() {
 			ix.mu.RUnlock()
 			return bm
@@ -490,6 +491,7 @@ func (ix *Index) domainWildcardBitmap(field, pattern string) *Bitmap {
 	fi := ix.fields[field]
 	if fi != nil {
 		if b := fi.suffix[suffix]; b != nil {
+			b = b.Clone()
 			ix.mu.RUnlock()
 			return b
 		}
@@ -523,7 +525,7 @@ func (ix *Index) vectorBitmap(field string, q []float64, k int, metric string, f
 		id    DocID
 		score float64
 	}
-	top := make([]pair, 0, k)
+	top := make([]pair, 0, min(k, 1024))
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
 	for id, v := range ix.vectors[field] {
@@ -568,6 +570,8 @@ func (ix *Index) vectorBitmap(field string, q []float64, k int, metric string, f
 }
 
 func (ix *Index) TruncateWAL() error {
+	ix.snapshotMu.Lock()
+	defer ix.snapshotMu.Unlock()
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	if ix.cfg.WALPath == "" {
@@ -581,7 +585,7 @@ func (ix *Index) TruncateWAL() error {
 		return err
 	}
 	ix.wal = f
-	ix.walSeq = 0
+	// Keep sequence numbers monotonic across truncation and snapshot reopen.
 	return nil
 }
 func openTrunc(path string) (*os.File, error) {

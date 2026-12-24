@@ -142,7 +142,9 @@ func (s *Server) deleteDocumentFH(c fh.Ctx) error {
 	if err := s.requireIndexFH(c); err != nil {
 		return err
 	}
-	_ = s.Index.Delete(strings.Clone(c.Param("id")))
+	if err := s.Index.Delete(strings.Clone(c.Param("id"))); err != nil {
+		return fhError(c, 500, err.Error())
+	}
 	return c.JSON(map[string]any{"ok": true})
 }
 
@@ -154,11 +156,11 @@ func (s *Server) searchFH(c fh.Ctx) error {
 	if err := c.BodyParser(&q); err != nil {
 		return s.badRequestFH(c, err)
 	}
-	if q.AfterDocID > 0 && len(q.Sort) > 0 {
-		return fhError(c, 400, "after_doc_id pagination cannot be combined with sort")
+	if err := q.validate(s.Index, 0); err != nil {
+		return s.badRequestFH(c, err)
 	}
-	if q.AfterDocID > 0 && q.Offset > 0 {
-		return fhError(c, 400, "after_doc_id pagination cannot be combined with offset")
+	if q.Cursor != "" {
+		return fhError(c, 400, "cursor requires partition storage")
 	}
 	verbose := q.Verbose
 	if raw := c.Query("verbose"); raw != "" {
@@ -167,11 +169,8 @@ func (s *Server) searchFH(c fh.Ctx) error {
 		}
 	}
 	started := time.Now()
-	res, hits := s.Index.SearchInto(SearchRequest{Query: q.ToQuery(), Limit: s.sanitizeLimit(q.Limit), Offset: q.Offset, AfterDocID: q.AfterDocID, SkipTotal: q.SkipTotal || !verbose, WithDocs: true, Sort: q.Sort, Facets: q.Facets}, nil)
-	response := hitResponse(hits, res.Total, time.Since(started), verbose)
-	if len(res.Facets) > 0 {
-		response["facets"] = res.Facets
-	}
+	res, _ := s.Index.SearchInto(SearchRequest{Profile: q.Profile, Projection: q.Projection, Query: q.ToQuery(), Limit: s.sanitizeLimit(q.Limit), Offset: q.Offset, AfterDocID: q.AfterDocID, SkipTotal: q.SkipTotal || !verbose, WithDocs: true, Sort: q.Sort, Facets: q.Facets}, nil)
+	response := resultResponse(res, time.Since(started), verbose)
 	return c.JSON(response)
 }
 
@@ -181,6 +180,9 @@ func (s *Server) countFH(c fh.Ctx) error {
 	}
 	var q WireQuery
 	if err := c.BodyParser(&q); err != nil {
+		return s.badRequestFH(c, err)
+	}
+	if err := q.validate(s.Index, 0); err != nil {
 		return s.badRequestFH(c, err)
 	}
 	return c.JSON(map[string]any{"count": s.Index.Count(q.ToQuery())})

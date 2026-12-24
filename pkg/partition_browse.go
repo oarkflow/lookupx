@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"strings"
 	"time"
 )
 
@@ -22,7 +23,7 @@ func unfilteredPartitionQuery(q Query) bool {
 // each partition's live DocID order, matching ordinary in-memory MatchAll
 // pagination. Only open partitions needed for the page. Immutable manifests
 // supply counts unless TTL makes the visible population time-dependent.
-func browsePartitionedPersistent(ctx context.Context, store PersistentStore, manifests []PersistentManifest, cfg Config, req SearchRequest, dst []Hit, signature [32]byte) (Result, error) {
+func browsePartitionedPersistent(ctx context.Context, store PersistentStore, manifests []PersistentManifest, cfg Config, req SearchRequest, dst []Hit, signature [32]byte, schema string, trace *ProfileEvent) (Result, error) {
 	started := time.Now()
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
@@ -43,14 +44,14 @@ func browsePartitionedPersistent(ctx context.Context, store PersistentStore, man
 			total += int(man.Docs)
 		}
 	}
-	schema := summarySchema(cfg)
+
 	dst = dst[:0]
 	offset := req.Offset
 	for _, man := range manifests {
 		if err := ctx.Err(); err != nil {
 			return Result{}, err
 		}
-		needPage := len(dst) < req.Limit
+		needPage := !req.countOnly && len(dst) < req.Limit
 		if !needPage && (req.SkipTotal || !ttl) {
 			break
 		}
@@ -60,7 +61,7 @@ func browsePartitionedPersistent(ctx context.Context, store PersistentStore, man
 			offset -= int(man.Docs)
 			continue
 		}
-		if !ttl && needPage {
+		if !ttl && needPage && len(req.Projection) == 0 {
 			if hits, ok := previewPartitionPage(man, schema, offset, req.Limit-len(dst), req.WithDocs); ok {
 				dst = append(dst, hits...)
 				offset = 0
@@ -72,7 +73,7 @@ func browsePartitionedPersistent(ctx context.Context, store PersistentStore, man
 		case <-ctx.Done():
 			return Result{}, ctx.Err()
 		}
-		ix, release, err := servingPartitions.acquire(ctx, store, man, cfg, signature)
+		ix, release, err := servingPartitions.acquireTracked(ctx, store, man, cfg, signature, trace)
 		if err != nil {
 			<-partitionSearchSlots
 			return Result{}, err
@@ -90,9 +91,13 @@ func browsePartitionedPersistent(ctx context.Context, store PersistentStore, man
 			}
 		}
 		if needPage && offset < visible {
-			localReq := SearchRequest{Query: MatchAll{}, Limit: req.Limit - len(dst), Offset: offset, SkipTotal: true, WithDocs: req.WithDocs}
+			localReq := SearchRequest{Query: MatchAll{}, Limit: req.Limit - len(dst), Offset: offset, SkipTotal: true, WithDocs: req.WithDocs, Projection: req.Projection}
 			_, hits := ix.SearchInto(localReq, nil)
-			detachPartitionHits(hits)
+			if ix.mappedRelease != nil {
+				for i := range hits {
+					hits[i].ID = strings.Clone(hits[i].ID)
+				}
+			}
 			dst = append(dst, hits...)
 			offset = 0
 		} else if needPage {

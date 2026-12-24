@@ -181,12 +181,13 @@ type SortField struct {
 }
 
 type Result struct {
-	Total   int                      `json:"total"`
-	Hits    []Hit                    `json:"hits"`
-	Facets  map[string][]FacetBucket `json:"facets,omitempty"`
-	Took    int64                    `json:"took_ns"`
-	TraceID string                   `json:"trace_id,omitempty"`
-	Profile []ProfileEvent           `json:"profile,omitempty"`
+	Total      int                      `json:"total"`
+	Hits       []Hit                    `json:"hits"`
+	Facets     map[string][]FacetBucket `json:"facets,omitempty"`
+	Took       int64                    `json:"took_ns"`
+	TraceID    string                   `json:"trace_id,omitempty"`
+	Profile    []ProfileEvent           `json:"profile,omitempty"`
+	NextCursor string                   `json:"next_cursor,omitempty"`
 }
 
 type AnalyzeToken struct {
@@ -195,9 +196,16 @@ type AnalyzeToken struct {
 }
 
 type ProfileEvent struct {
-	Clause string `json:"clause"`
-	TookNS int64  `json:"took_ns"`
-	Hits   int    `json:"hits"`
+	Opens        int    `json:"partition_opens"`
+	CacheHits    int    `json:"cache_hits"`
+	SummaryReads int    `json:"summary_reads,omitempty"`
+	Clause       string `json:"clause"`
+	Field        string `json:"field,omitempty"`
+	Estimated    int    `json:"estimated,omitempty"`
+	Partitions   int    `json:"partitions,omitempty"`
+	Pruned       int    `json:"pruned,omitempty"`
+	TookNS       int64  `json:"took_ns"`
+	Hits         int    `json:"hits"`
 }
 
 type Highlight struct {

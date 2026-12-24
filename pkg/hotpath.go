@@ -3,6 +3,8 @@ package pkg
 import (
 	"sort"
 	"sync"
+	"time"
+	"unicode/utf8"
 )
 
 type Groupspace struct {
@@ -21,6 +23,11 @@ func ReleaseGroupspace(w *Groupspace) {
 	if w == nil {
 		return
 	}
+	if cap(w.Hits) > 4096 || cap(w.IDs) > 65536 || cap(w.Tokens) > 4096 || w.Bitmap != nil && (cap(w.Bitmap.words) > 65536 || cap(w.Bitmap.sparse) > 65536) {
+		return
+	}
+	clear(w.Hits[:cap(w.Hits)])
+	clear(w.Tokens[:cap(w.Tokens)])
 	w.Hits = w.Hits[:0]
 	w.IDs = w.IDs[:0]
 	w.Tokens = w.Tokens[:0]
@@ -50,7 +57,24 @@ func (ix *Index) Collect(q Query, dst []string) []string {
 	return dst
 }
 func (ix *Index) SearchInto(req SearchRequest, dst []Hit) (Result, []Hit) {
-	return ix.searchIntoFast(req, dst)
+	if req.Offset < 0 {
+		req.Offset = 0
+	}
+	if req.Query == nil {
+		req.Query = MatchAll{}
+	}
+	var started time.Time
+	if req.Profile {
+		started = time.Now()
+	}
+	res, h := ix.searchIntoFast(req, dst)
+	if req.SkipTotal {
+		res.Total = -1
+	}
+	if req.Profile {
+		res.Profile = ix.explain(req.Query, time.Since(started), len(h))
+	}
+	return res, h
 }
 
 func (ix *Index) Profile(q Query) []ProfileEvent {
@@ -81,15 +105,6 @@ func queryName(q Query) string {
 	}
 }
 
-func (q And) optimized(ix *Index) *Bitmap {
-	qs := append([]Query(nil), q...)
-	sort.Slice(qs, func(i, j int) bool { return estimate(ix, qs[i]) < estimate(ix, qs[j]) })
-	return And(qs).eval(ix)
-}
-func estimate(ix *Index, q Query) int { bm := q.eval(ix); return bm.Count() }
-
-// SearchInto executes the common no-sort/no-facet search path without allocating result slices.
-// It reuses dst for hits and only allocates when WithDocs is true because documents are cloned.
 func (ix *Index) searchIntoFast(req SearchRequest, dst []Hit) (Result, []Hit) {
 	start := int64(0)
 	if ix.cfg.CollectTook {
@@ -101,143 +116,104 @@ func (ix *Index) searchIntoFast(req SearchRequest, dst []Hit) (Result, []Hit) {
 	if req.Query == nil {
 		req.Query = MatchAll{}
 	}
-	if req.AfterDocID > 0 {
-		if len(req.Sort) != 0 || len(req.Facets) != 0 || req.WithDocs {
-			res := ix.Search(req)
-			dst = append(dst[:0], res.Hits...)
-			res.Hits = dst
-			return res, dst
-		}
-		bm := req.Query.eval(ix)
-		dst = dst[:0]
-		ix.mu.RLock()
-		total := -1
-		if !req.SkipTotal {
-			total = ix.countLiveLocked(bm)
-		}
-		bm.EachAfter(req.AfterDocID, func(id DocID) bool {
-			if ix.isDeletedOrExpiredLocked(id) {
-				return true
-			}
-			dst = append(dst, Hit{ID: ix.externalID(id), DocID: id, Score: 1})
-			return len(dst) < req.Limit
-		})
-		ix.mu.RUnlock()
-		return Result{Total: total, Hits: dst, Took: ix.elapsed(start)}, dst
-	}
-	if len(req.Sort) != 0 || len(req.Facets) != 0 || req.WithDocs {
-		res := ix.Search(req)
-		dst = append(dst[:0], res.Hits...)
-		res.Hits = dst
-		return res, dst
+	_, ranked := globalTermFromQuery(req.Query)
+	if len(req.Sort) > 0 || len(req.Facets) > 0 || ranked && req.AfterDocID == 0 {
+		res := ix.searchAdvanced(req, dst, start)
+		return res, res.Hits
 	}
 	switch q := req.Query.(type) {
+	case MatchAll:
+		ix.mu.RLock()
+		defer ix.mu.RUnlock()
+		return ix.collectLocked(ix.live, 0, req, dst, start)
 	case Term:
-		return ix.searchTermIntoFast(q, req, dst, start)
-	case Terms:
-		return ix.searchTermsIntoFast(q, req, dst, start)
+		return ix.directPosting(q.Field, q.Value, false, req, dst, start)
+	case Prefix:
+		return ix.directPosting(q.Field, q.Value, true, req, dst, start)
+	case Terms, Fuzzy, CIDR:
+		return ix.unionSearch(req, dst, start)
 	case Range:
 		return ix.searchRangeIntoFast(q, req, dst, start)
 	case Contains:
 		return ix.searchContainsIntoFast(q, req, dst, start)
-	case Fuzzy:
-		return ix.searchFuzzyIntoFast(q, req, dst, start)
-	case CIDR:
-		return ix.searchCIDRIntoFast(q, req, dst, start)
+	case Bool:
+		if _, ok := globalTermFromQuery(q); !ok {
+			return ix.searchBoolIntoFast(q, req, dst, start)
+		}
 	case VectorQuery:
 		return ix.searchVectorIntoFast(q, req, dst, start)
-	case Bool:
-		return ix.searchBoolIntoFast(q, req, dst, start)
-	case TupleCompositeQuery:
-		ex := extras(ix)
-		ex.mu.RLock()
-		c := ex.composite
-		ex.mu.RUnlock()
-		if c != nil {
-			dst = c.Search(ix, q.Term, q.GroupID, q.DateKey, q.Source, req.Limit, dst)
-			return Result{Total: len(dst), Took: ix.elapsed(start)}, dst
+	}
+	return ix.searchBitmapIntoFast(req.Query.eval(ix), req, dst, start)
+}
+
+func (ix *Index) directPosting(field, value string, prefix bool, req SearchRequest, dst []Hit, start int64) (Result, []Hit) {
+	ix.mu.RLock()
+	sf, ok := ix.fieldByNameLocked(field)
+	if !ok {
+		ix.mu.RUnlock()
+		return Result{Hits: dst[:0], Took: ix.elapsed(start)}, dst[:0]
+	}
+	fi := sf.fi
+	var one DocID
+	var bm *Bitmap
+	if prefix {
+		v := normalize(value, sf.opt.Lowercase)
+		one, bm = fi.prefixOne[v], fi.prefix[v]
+		if one == 0 && bm == nil && sf.opt.Kind == FieldText && v != "" {
+			ix.mu.RUnlock()
+			return ix.searchBitmapIntoFast(ix.prefixBitmap(field, value), req, dst, start)
+		}
+	} else {
+		v := normalizeStringByKind(sf.special, value, sf.opt.Lowercase)
+		one = fi.unique[v]
+		if one == 0 {
+			one, bm = fi.termOne[v], fi.terms[v]
 		}
 	}
-	bm := req.Query.eval(ix)
-	return ix.searchBitmapIntoFast(bm, req, dst, start)
+	defer ix.mu.RUnlock()
+	return ix.collectLocked(bm, one, req, dst, start)
 }
 
 func (ix *Index) searchBitmapIntoFast(bm *Bitmap, req SearchRequest, dst []Hit, start int64) (Result, []Hit) {
-	dst = dst[:0]
-	skipped := 0
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
-	total := -1
-	if !req.SkipTotal {
-		total = ix.countLiveLocked(bm)
-	}
-	bm.Each(func(id DocID) bool {
+	return ix.collectLocked(bm, 0, req, dst, start)
+}
+
+func (ix *Index) collectLocked(bm *Bitmap, one DocID, req SearchRequest, dst []Hit, start int64) (Result, []Hit) {
+	dst = dst[:0]
+	total := 0
+	visit := func(id DocID) bool {
 		if ix.isDeletedOrExpiredLocked(id) {
 			return true
 		}
-		if skipped < req.Offset {
-			skipped++
+		if req.Offset > 0 {
+			req.Offset--
 			return true
 		}
-		if len(dst) >= req.Limit {
-			return false
+		h := Hit{ID: ix.externalID(id), DocID: id, Score: 1}
+		if req.WithDocs {
+			h.Doc = ix.projectLocked(id, req.Projection)
 		}
-		dst = append(dst, Hit{ID: ix.externalID(id), DocID: id, Score: 1})
+		dst = append(dst, h)
 		return len(dst) < req.Limit
-	})
-	return Result{Total: total, Hits: dst, Took: ix.elapsed(start)}, dst
-}
-
-func (ix *Index) searchTermIntoFast(q Term, req SearchRequest, dst []Hit, start int64) (Result, []Hit) {
-	dst = dst[:0]
-	total, skipped := 0, 0
-	if req.SkipTotal {
-		total = -1
 	}
-	ix.mu.RLock()
-	defer ix.mu.RUnlock()
-	opt := ix.cfg.Schema.Fields[q.Field]
-	fi := ix.fields[q.Field]
-	if fi == nil {
-		return Result{Hits: dst, Took: ix.elapsed(start)}, dst
-	}
-	val := normalizeSpecialString(q.Field, q.Value, opt.Lowercase)
-	if did, ok := fi.unique[val]; ok && (!ix.hasTTL && !ix.hasDeletes || !ix.isDeletedOrExpiredLocked(did)) {
-		if !req.SkipTotal {
+	if one != 0 {
+		if !ix.isDeletedOrExpiredLocked(one) {
 			total = 1
+			if one > req.AfterDocID {
+				visit(one)
+			}
 		}
-		if req.Offset == 0 && req.Limit > 0 {
-			dst = append(dst, Hit{ID: ix.externalID(did), DocID: did, Score: 1})
-		}
-		return Result{Total: total, Hits: dst, Took: ix.elapsed(start)}, dst
-	}
-	if did := fi.termOne[val]; did != 0 && (!ix.hasTTL && !ix.hasDeletes || !ix.isDeletedOrExpiredLocked(did)) {
+	} else if bm != nil {
 		if !req.SkipTotal {
-			total = 1
+			total = ix.countLiveLocked(bm)
 		}
-		if skipped >= req.Offset && len(dst) < req.Limit {
-			dst = append(dst, Hit{ID: ix.externalID(did), DocID: did, Score: 1})
+		if req.AfterDocID == 0 {
+			bm.Each(visit)
+		} else {
+			bm.EachAfter(req.AfterDocID, visit)
 		}
-		return Result{Total: total, Hits: dst, Took: ix.elapsed(start)}, dst
-	}
-	if bm := fi.terms[val]; bm != nil {
-		bm.Each(func(id DocID) bool {
-			if ix.isDeletedOrExpiredLocked(id) {
-				return true
-			}
-			if !req.SkipTotal {
-				total++
-			}
-			if skipped < req.Offset {
-				skipped++
-				return true
-			}
-			if len(dst) >= req.Limit {
-				return false
-			}
-			dst = append(dst, Hit{ID: ix.externalID(id), DocID: id, Score: 1})
-			return true
-		})
 	}
 	return Result{Total: total, Hits: dst, Took: ix.elapsed(start)}, dst
 }
@@ -280,78 +256,10 @@ func (ix *Index) CountTerm(field, value string) int {
 	return ix.countLiveLocked(bm)
 }
 
-func (ix *Index) searchTermsIntoFast(q Terms, req SearchRequest, dst []Hit, start int64) (Result, []Hit) {
-	dst = dst[:0]
-	total, skipped := 0, 0
-	if req.SkipTotal {
-		total = -1
-	}
-	ix.mu.RLock()
-	defer ix.mu.RUnlock()
-	sf, ok := ix.fieldByNameLocked(q.Field)
-	if !ok {
-		return Result{Hits: dst, Took: ix.elapsed(start)}, dst
-	}
-	for _, raw := range q.Values {
-		val := normalizeStringByKind(sf.special, raw, sf.opt.Lowercase)
-		if did, ok := sf.fi.unique[val]; ok && !ix.isDeletedOrExpiredLocked(did) {
-			if !req.SkipTotal {
-				total++
-			}
-			if skipped < req.Offset {
-				skipped++
-				continue
-			}
-			if len(dst) < req.Limit {
-				dst = append(dst, Hit{ID: ix.externalID(did), DocID: did, Score: 1})
-			}
-			continue
-		}
-		if did := sf.fi.termOne[val]; did != 0 && !ix.isDeletedOrExpiredLocked(did) {
-			if !req.SkipTotal {
-				total++
-			}
-			if skipped < req.Offset {
-				skipped++
-				continue
-			}
-			if len(dst) < req.Limit {
-				dst = append(dst, Hit{ID: ix.externalID(did), DocID: did, Score: 1})
-			}
-			continue
-		}
-		if bm := sf.fi.terms[val]; bm != nil {
-			bm.Each(func(id DocID) bool {
-				if ix.isDeletedOrExpiredLocked(id) {
-					return true
-				}
-				if !req.SkipTotal {
-					total++
-				}
-				if skipped < req.Offset {
-					skipped++
-					return true
-				}
-				if len(dst) >= req.Limit {
-					return false
-				}
-				dst = append(dst, Hit{ID: ix.externalID(id), DocID: id, Score: 1})
-				return true
-			})
-		}
-		if len(dst) >= req.Limit && req.Limit > 0 {
-			break
-		}
-	}
-	return Result{Total: total, Hits: dst, Took: ix.elapsed(start)}, dst
-}
-
 func (ix *Index) searchRangeIntoFast(q Range, req SearchRequest, dst []Hit, start int64) (Result, []Hit) {
-	dst = dst[:0]
-	total, skipped := 0, 0
-	if req.SkipTotal {
-		total = -1
-	}
+	w := AcquireGroupspace()
+	defer ReleaseGroupspace(w)
+	var res Result
 	min, hasMin, minInc := boundFloat(q.GTE, q.GT, true)
 	max, hasMax, maxInc := boundFloat(q.LTE, q.LT, false)
 	ok := ix.withSortedNumericRead(q.Field, func(pairs []numPair) {
@@ -375,27 +283,18 @@ func (ix *Index) searchRangeIntoFast(q Range, req SearchRequest, dst []Hit, star
 		if hi < lo {
 			hi = lo
 		}
-		for _, p := range pairs[lo:hi] {
-			if ix.isDeletedOrExpiredLocked(p.id) {
-				continue
-			}
-			if !req.SkipTotal {
-				total++
-			}
-			if skipped < req.Offset {
-				skipped++
-				continue
-			}
-			if len(dst) >= req.Limit {
-				break
-			}
-			dst = append(dst, Hit{ID: ix.externalID(p.id), DocID: p.id, Score: 1})
+		if hi-lo > 32 {
+			w.Bitmap.promote(ix.nextDocID)
 		}
+		for _, p := range pairs[lo:hi] {
+			w.Bitmap.Add(p.id)
+		}
+		res, dst = ix.collectLocked(w.Bitmap, 0, req, dst, start)
 	})
 	if !ok {
-		return Result{Hits: dst, Took: ix.elapsed(start)}, dst
+		return Result{Hits: dst[:0], Took: ix.elapsed(start)}, dst[:0]
 	}
-	return Result{Total: total, Hits: dst, Took: ix.elapsed(start)}, dst
+	return res, dst
 }
 
 func (ix *Index) fieldByNameLocked(name string) (*schemaField, bool) {
@@ -406,37 +305,62 @@ func (ix *Index) fieldByNameLocked(name string) (*schemaField, bool) {
 	return &ix.fieldList[id], true
 }
 
+// maxFastBoolClauses bounds the term/range/not clauses the allocation-free
+// Bool path handles with fixed-size stack arrays. Queries past the bound, or
+// with an unsupported clause shape, fall back to the general bitmap evaluator.
+const maxFastBoolClauses = 8
+
+type fastRangeCheck struct {
+	values                         []float64
+	exists                         *Bitmap
+	min, max                       float64
+	hasMin, hasMax, minInc, maxInc bool
+}
+type fastTermCheck struct {
+	fi  *fieldIndex
+	val string
+}
+
 func (ix *Index) searchBoolIntoFast(q Bool, req SearchRequest, dst []Hit, start int64) (Result, []Hit) {
-	if len(q.Should) != 0 || len(q.Must) != 1 || len(q.Filter) > 1 || len(q.MustNot) > 1 {
+	if len(q.Filter) == 1 && len(q.Must)+len(q.Should)+len(q.MustNot) == 0 {
+		if term, ok := q.Filter[0].(Term); ok {
+			return ix.directPosting(term.Field, term.Value, false, req, dst, start)
+		}
+	}
+	required := len(q.Must) + len(q.Filter)
+	if len(q.Should) != 0 || required == 0 || required > maxFastBoolClauses || len(q.MustNot) > maxFastBoolClauses {
 		bm := q.eval(ix)
 		return ix.searchBitmapIntoFast(bm, req, dst, start)
 	}
-	mt, ok := q.Must[0].(Term)
-	if !ok {
+	var termBuf [maxFastBoolClauses]Term
+	var rangeBuf [maxFastBoolClauses]Range
+	terms, ranges := termBuf[:0], rangeBuf[:0]
+	for _, clauses := range [2][]Query{q.Must, q.Filter} {
+		for _, c := range clauses {
+			switch v := c.(type) {
+			case Term:
+				terms = append(terms, v)
+			case Range:
+				ranges = append(ranges, v)
+			default:
+				bm := q.eval(ix)
+				return ix.searchBitmapIntoFast(bm, req, dst, start)
+			}
+		}
+	}
+	if len(terms) == 0 {
 		bm := q.eval(ix)
 		return ix.searchBitmapIntoFast(bm, req, dst, start)
 	}
-	var rg Range
-	hasRange := false
-	if len(q.Filter) == 1 {
-		var ok bool
-		rg, ok = q.Filter[0].(Range)
+	var notBuf [maxFastBoolClauses]Term
+	nots := notBuf[:0]
+	for _, c := range q.MustNot {
+		nt, ok := c.(Term)
 		if !ok {
 			bm := q.eval(ix)
 			return ix.searchBitmapIntoFast(bm, req, dst, start)
 		}
-		hasRange = true
-	}
-	var nt Term
-	hasNot := false
-	if len(q.MustNot) == 1 {
-		var ok bool
-		nt, ok = q.MustNot[0].(Term)
-		if !ok {
-			bm := q.eval(ix)
-			return ix.searchBitmapIntoFast(bm, req, dst, start)
-		}
-		hasNot = true
+		nots = append(nots, nt)
 	}
 	dst = dst[:0]
 	total, skipped := 0, 0
@@ -445,68 +369,98 @@ func (ix *Index) searchBoolIntoFast(q Bool, req SearchRequest, dst []Hit, start 
 	}
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
-	msf, ok := ix.fieldByNameLocked(mt.Field)
+	msf, ok := ix.fieldByNameLocked(terms[0].Field)
 	if !ok {
 		return Result{Hits: dst, Took: ix.elapsed(start)}, dst
 	}
-	mval := normalizeStringByKind(msf.special, mt.Value, msf.opt.Lowercase)
-	var min, max float64
-	var hasMin, hasMax, minInc, maxInc bool
-	if hasRange {
-		min, hasMin, minInc = boundFloat(rg.GTE, rg.GT, true)
-		max, hasMax, maxInc = boundFloat(rg.LTE, rg.LT, false)
-	}
-	var nsf *schemaField
-	var nval string
-	if hasNot {
-		if s, ok := ix.fieldByNameLocked(nt.Field); ok {
-			nsf = s
-			nval = normalizeStringByKind(s.special, nt.Value, s.opt.Lowercase)
+	mval := normalizeStringByKind(msf.special, terms[0].Value, msf.opt.Lowercase)
+	var otherBuf [maxFastBoolClauses]fastTermCheck
+	others := otherBuf[:0]
+	for _, t := range terms[1:] {
+		sf, ok := ix.fieldByNameLocked(t.Field)
+		if !ok {
+			return Result{Hits: dst, Took: ix.elapsed(start)}, dst
 		}
+		others = append(others, fastTermCheck{sf.fi, normalizeStringByKind(sf.special, t.Value, sf.opt.Lowercase)})
+	}
+	var rangeChecksBuf [maxFastBoolClauses]fastRangeCheck
+	rchecks := rangeChecksBuf[:0]
+	for _, rg := range ranges {
+		min, hasMin, minInc := boundFloat(rg.GTE, rg.GT, true)
+		max, hasMax, maxInc := boundFloat(rg.LTE, rg.LT, false)
+		rchecks = append(rchecks, fastRangeCheck{
+			values: ix.numericDense[rg.Field], exists: ix.numericExists[rg.Field],
+			min: min, max: max, hasMin: hasMin, hasMax: hasMax, minInc: minInc, maxInc: maxInc,
+		})
+	}
+	var notChecksBuf [maxFastBoolClauses]fastTermCheck
+	nchecks := notChecksBuf[:0]
+	for _, nt := range nots {
+		var fi *fieldIndex
+		var val string
+		if sf, ok := ix.fieldByNameLocked(nt.Field); ok {
+			fi = sf.fi
+			val = normalizeStringByKind(sf.special, nt.Value, sf.opt.Lowercase)
+		}
+		nchecks = append(nchecks, fastTermCheck{fi, val})
 	}
 	visit := func(id DocID) bool {
 		if ix.isDeletedOrExpiredLocked(id) {
 			return true
 		}
-		if hasRange {
-			v, ok := ix.numericValueLocked(rg.Field, id)
-			if !ok {
+		for i := range rchecks {
+			rc := &rchecks[i]
+			if int(id) >= len(rc.values) || rc.exists == nil || !rc.exists.Has(id) {
 				return true
 			}
-			if hasMin {
-				if minInc {
-					if v < min {
+			v := rc.values[id]
+			if rc.hasMin {
+				if rc.minInc {
+					if v < rc.min {
 						return true
 					}
-				} else if v <= min {
+				} else if v <= rc.min {
 					return true
 				}
 			}
-			if hasMax {
-				if maxInc {
-					if v > max {
+			if rc.hasMax {
+				if rc.maxInc {
+					if v > rc.max {
 						return true
 					}
-				} else if v >= max {
+				} else if v >= rc.max {
 					return true
 				}
 			}
 		}
-		if nsf != nil && ix.termHasLocked(nsf.fi, nval, id) {
-			return true
+		for i := range others {
+			if !ix.termHasLocked(others[i].fi, others[i].val, id) {
+				return true
+			}
+		}
+		for i := range nchecks {
+			if nchecks[i].fi != nil && ix.termHasLocked(nchecks[i].fi, nchecks[i].val, id) {
+				return true
+			}
 		}
 		if !req.SkipTotal {
 			total++
+		}
+		if id <= req.AfterDocID {
+			return true
 		}
 		if skipped < req.Offset {
 			skipped++
 			return true
 		}
-		if len(dst) >= req.Limit {
-			return false
+		if len(dst) < req.Limit {
+			h := Hit{ID: ix.externalID(id), DocID: id, Score: 1}
+			if req.WithDocs {
+				h.Doc = ix.projectLocked(id, req.Projection)
+			}
+			dst = append(dst, h)
 		}
-		dst = append(dst, Hit{ID: ix.externalID(id), DocID: id, Score: 1})
-		return true
+		return !req.SkipTotal || len(dst) < req.Limit
 	}
 	if did, ok := msf.fi.unique[mval]; ok {
 		visit(did)
@@ -535,157 +489,20 @@ func (ix *Index) termHasLocked(fi *fieldIndex, val string, id DocID) bool {
 }
 
 func (ix *Index) searchContainsIntoFast(q Contains, req SearchRequest, dst []Hit, start int64) (Result, []Hit) {
-	dst = dst[:0]
 	ix.mu.RLock()
-	defer ix.mu.RUnlock()
-	sf, ok := ix.fieldByNameLocked(q.Field)
-	if !ok {
-		return Result{Hits: dst, Took: ix.elapsed(start)}, dst
-	}
-	val := normalize(q.Value, sf.opt.Lowercase)
-	gs := grams(val, sf.opt.MinGram, sf.opt.MaxGram, ix.scratch)
-	if len(gs) != 1 {
-		return ix.searchBitmapIntoFastNoLock(Contains{q.Field, q.Value}.eval(ix), req, dst, start)
-	}
-	return ix.collectPostingLocked(sf.fi.ngram, sf.fi.ngramOne, gs[0], req, dst, start)
-}
-
-func (ix *Index) searchFuzzyIntoFast(q Fuzzy, req SearchRequest, dst []Hit, start int64) (Result, []Hit) {
-	dst = dst[:0]
-	total, skipped := 0, 0
-	if req.SkipTotal {
-		total = -1
-	}
-	ix.mu.RLock()
-	defer ix.mu.RUnlock()
-	sf, ok := ix.fieldByNameLocked(q.Field)
-	if !ok {
-		return Result{Hits: dst, Took: ix.elapsed(start)}, dst
-	}
-	value := normalize(q.Value, sf.opt.Lowercase)
-	if value == "" {
-		return Result{Hits: dst, Took: ix.elapsed(start)}, dst
-	}
-	dist := q.Distance
-	if dist <= 0 {
-		dist = 1
-	}
-	limitTerms := q.LimitTerms
-	if limitTerms <= 0 {
-		limitTerms = 256
-	}
-	seenTerms := 0
-	for _, term := range sf.fi.fuzzyTerms[value[0]] {
-		if abs(len(term)-len(value)) > dist || levenshtein(term, value, dist) > dist {
-			continue
+	if sf, ok := ix.fieldByNameLocked(q.Field); ok && sf.opt.Ngram {
+		v := normalize(q.Value, sf.opt.Lowercase)
+		n := sf.opt.MinGram
+		if n <= 0 {
+			n = 2
 		}
-		visit := func(id DocID) bool {
-			if ix.isDeletedOrExpiredLocked(id) {
-				return true
-			}
-			if !req.SkipTotal {
-				total++
-			}
-			if skipped < req.Offset {
-				skipped++
-				return true
-			}
-			if len(dst) >= req.Limit {
-				return false
-			}
-			dst = append(dst, Hit{ID: ix.externalID(id), DocID: id, Score: 1})
-			return true
-		}
-		if did := sf.fi.termOne[term]; did != 0 {
-			visit(did)
-		} else if bm := sf.fi.terms[term]; bm != nil {
-			bm.Each(visit)
-		}
-		seenTerms++
-		if seenTerms >= limitTerms || len(dst) >= req.Limit {
-			break
+		if utf8.RuneCountInString(v) == n {
+			defer ix.mu.RUnlock()
+			return ix.collectLocked(sf.fi.ngram[v], sf.fi.ngramOne[v], req, dst, start)
 		}
 	}
-	return Result{Total: total, Hits: dst, Took: ix.elapsed(start)}, dst
-}
-
-func (ix *Index) searchCIDRIntoFast(q CIDR, req SearchRequest, dst []Hit, start int64) (Result, []Hit) {
-	dst = dst[:0]
-	base, ones, ok := parseCIDR4(q.Value)
-	if !ok {
-		return Result{Hits: dst, Took: ix.elapsed(start)}, dst
-	}
-	mask := uint32(0)
-	if ones != 0 {
-		mask = ^uint32(0) << uint(32-ones)
-	}
-	lo := base & mask
-	hi := lo | ^mask
-	total, skipped := 0, 0
-	if req.SkipTotal {
-		total = -1
-	}
-	ix.withSortedIPv4Read(q.Field, func(pairs []ipPair) {
-		s := sort.Search(len(pairs), func(i int) bool { return pairs[i].v >= lo })
-		e := sort.Search(len(pairs), func(i int) bool { return pairs[i].v > hi })
-		for _, p := range pairs[s:e] {
-			if ix.isDeletedOrExpiredLocked(p.id) {
-				continue
-			}
-			if !req.SkipTotal {
-				total++
-			}
-			if skipped < req.Offset {
-				skipped++
-				continue
-			}
-			if len(dst) >= req.Limit {
-				break
-			}
-			dst = append(dst, Hit{ID: ix.externalID(p.id), DocID: p.id, Score: 1})
-		}
-	})
-	return Result{Total: total, Hits: dst, Took: ix.elapsed(start)}, dst
-}
-
-func (ix *Index) collectPostingLocked(m map[string]*Bitmap, one map[string]DocID, term string, req SearchRequest, dst []Hit, start int64) (Result, []Hit) {
-	total, skipped := 0, 0
-	if req.SkipTotal {
-		total = -1
-	}
-	if did := one[term]; did != 0 && !ix.isDeletedOrExpiredLocked(did) {
-		if !req.SkipTotal {
-			total = 1
-		}
-		if req.Offset == 0 && req.Limit > 0 {
-			dst = append(dst, Hit{ID: ix.externalID(did), DocID: did, Score: 1})
-		}
-		return Result{Total: total, Hits: dst, Took: ix.elapsed(start)}, dst
-	}
-	if bm := m[term]; bm != nil {
-		bm.Each(func(id DocID) bool {
-			if ix.isDeletedOrExpiredLocked(id) {
-				return true
-			}
-			if !req.SkipTotal {
-				total++
-			}
-			if skipped < req.Offset {
-				skipped++
-				return true
-			}
-			if len(dst) >= req.Limit {
-				return false
-			}
-			dst = append(dst, Hit{ID: ix.externalID(id), DocID: id, Score: 1})
-			return true
-		})
-	}
-	return Result{Total: total, Hits: dst, Took: ix.elapsed(start)}, dst
-}
-
-func (ix *Index) searchBitmapIntoFastNoLock(bm *Bitmap, req SearchRequest, dst []Hit, start int64) (Result, []Hit) {
-	return ix.searchBitmapIntoFast(bm, req, dst, start)
+	ix.mu.RUnlock()
+	return ix.searchBitmapIntoFast(q.eval(ix), req, dst, start)
 }
 
 func parseCIDR4(s string) (uint32, int, bool) {
@@ -749,87 +566,99 @@ func (ix *Index) searchVectorIntoFast(q VectorQuery, req SearchRequest, dst []Hi
 	dst = dst[:0]
 	k := q.K
 	if k <= 0 {
-		k = req.Limit
-	}
-	if k <= 0 {
 		k = 10
 	}
 	var allowed *Bitmap
 	if q.Filter != nil {
-		// Evaluate vector filters before taking the index read lock. Some filters,
-		// especially numeric ranges, may need a short write lock to refresh sorted
-		// columns. Holding RLock here would deadlock those filters. Clone the bitmap
-		// so ANN traversal sees a stable filter even if a writer arrives afterward.
 		allowed = q.Filter.eval(ix)
-		if allowed != nil {
-			allowed = allowed.Clone()
-		}
 	}
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
-	ann := ix.anns[q.Field]
-	if ann != nil {
-		before := len(dst)
-		dst = ann.Search(q.Vector, k, q.Metric, q.EFSearch, q.Oversample, q.Exact, allowed, ix, dst, req.Limit)
-		return Result{Total: len(dst) - before, Hits: dst, Took: ix.elapsed(start)}, dst
+	if ann := ix.anns[q.Field]; ann != nil {
+		dst = ann.Search(q.Vector, k, q.Metric, q.EFSearch, q.Oversample, q.Exact, allowed, ix, dst, k)
 	}
-	if k > 64 {
-		ix.mu.RUnlock()
-		bm := q.eval(ix)
-		ix.mu.RLock()
-		return ix.searchBitmapIntoFast(bm, req, dst, start)
-	}
-	type vpair struct {
-		id    DocID
-		score float64
-	}
-	var buf [64]vpair
-	top := buf[:0]
-	for id, v := range ix.vectors[q.Field] {
-		if ix.isDeletedOrExpiredLocked(id) {
-			continue
+	total := len(dst)
+	from := min(total, req.Offset)
+	n := min(total-from, req.Limit)
+	copy(dst, dst[from:from+n])
+	dst = dst[:n]
+	if req.WithDocs {
+		for i := range dst {
+			dst[i].Doc = ix.projectLocked(dst[i].DocID, req.Projection)
 		}
-		var sc float64
-		switch normalizeVectorMetric(q.Metric) {
-		case "l2":
-			sc = l2(q.Vector, v)
-		case "dot":
-			sc = dot(q.Vector, v)
-		default:
-			sc = cosine(q.Vector, v)
+	}
+	return Result{Total: total, Hits: dst, Took: ix.elapsed(start)}, dst
+}
+
+// unionSearch deduplicates overlapping postings before counting and paging.
+// The pooled bitset owns its storage and never points into an index.
+func (ix *Index) unionSearch(req SearchRequest, dst []Hit, start int64) (Result, []Hit) {
+	w := AcquireGroupspace()
+	defer ReleaseGroupspace(w)
+	bm := w.Bitmap
+	if q, ok := req.Query.(CIDR); ok {
+		base, n, valid := parseCIDR4(q.Value)
+		if !valid {
+			return Result{Hits: dst[:0]}, dst[:0]
 		}
-		if len(top) < k {
-			top = append(top, vpair{id, sc})
-			if len(top) == k {
-				for i := 1; i < len(top); i++ {
-					if top[i].score < top[0].score {
-						top[0], top[i] = top[i], top[0]
-					}
+		mask := ^uint32(0) << uint(32-n)
+		lo := base & mask
+		hi := lo | ^mask
+		var result Result
+		ix.withSortedIPv4Read(q.Field, func(pairs []ipPair) {
+			left := sort.Search(len(pairs), func(i int) bool { return pairs[i].v >= lo })
+			right := sort.Search(len(pairs), func(i int) bool { return pairs[i].v > hi })
+			if right-left > 32 {
+				bm.promote(ix.nextDocID)
+			}
+			for _, p := range pairs[left:right] {
+				bm.AddUnsafe(p.id)
+			}
+			result, dst = ix.collectLocked(bm, 0, req, dst, start)
+		})
+		return result, dst
+	}
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	add := func(fi *fieldIndex, v string) {
+		if did := fi.unique[v]; did != 0 {
+			bm.Add(did)
+			return
+		}
+		if did := fi.termOne[v]; did != 0 {
+			bm.Add(did)
+			return
+		}
+		if posting := fi.terms[v]; posting != nil {
+			if posting.isDense() {
+				bm.promote(DocID(len(posting.words)*64 - 1))
+				for i, bits := range posting.words {
+					bm.words[i] |= bits
+				}
+			} else {
+				if len(posting.sparse) > 32 {
+					bm.promote(ix.nextDocID)
+				}
+				for _, id := range posting.sparse {
+					bm.AddUnsafe(id)
 				}
 			}
-			continue
 		}
-		if sc <= top[0].score {
-			continue
+	}
+	switch q := req.Query.(type) {
+	case Terms:
+		if sf, ok := ix.fieldByNameLocked(q.Field); ok {
+			for _, v := range q.Values {
+				add(sf.fi, normalizeStringByKind(sf.special, v, sf.opt.Lowercase))
+			}
 		}
-		top[0] = vpair{id, sc}
-		for i := 1; i < len(top); i++ {
-			if top[i].score < top[0].score {
-				top[0], top[i] = top[i], top[0]
+	case Fuzzy:
+		if sf, ok := ix.fieldByNameLocked(q.Field); ok {
+			value := normalize(q.Value, sf.opt.Lowercase)
+			if value != "" {
+				sf.fi.eachFuzzy(value, q.Distance, q.LimitTerms, func(v string) { add(sf.fi, v) })
 			}
 		}
 	}
-	sort.Slice(top, func(i, j int) bool { return top[i].score > top[j].score })
-	from := req.Offset
-	if from > len(top) {
-		from = len(top)
-	}
-	to := from + req.Limit
-	if req.Limit <= 0 || to > len(top) {
-		to = len(top)
-	}
-	for _, p := range top[from:to] {
-		dst = append(dst, Hit{ID: ix.externalID(p.id), DocID: p.id, Score: p.score})
-	}
-	return Result{Total: len(top), Hits: dst, Took: ix.elapsed(start)}, dst
+	return ix.collectLocked(bm, 0, req, dst, start)
 }
