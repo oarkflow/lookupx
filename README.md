@@ -1633,6 +1633,20 @@ make bench-lookupx LOOPS=1000 FIELDS=term,group_id,date_key
 make bench-lucene LOOPS=1000 FIELDS=term,group_id,date_key
 ```
 
+Lucene always serves from its on-disk index. To compare that fairly against LookupX also serving from disk (instead of the default in-memory index), persist LookupX's build via `FileMMapSegmentStore` and reopen a fresh, mmap-backed copy for the query phase:
+
+```bash
+make bench-compare-disk ROWS=100000 LOOPS=1000 FIELDS=term,group_id,date_key
+```
+
+or independently:
+
+```bash
+make bench-lookupx-disk LOOPS=1000 FIELDS=term,group_id,date_key
+```
+
+The result JSON adds `"disk": true` and `store_bytes` (on-disk segment size, comparable to Lucene's own `store_bytes`) alongside the usual indexing and query timings.
+
 Results are written to:
 
 ```text

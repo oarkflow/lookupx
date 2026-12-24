@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -33,11 +34,13 @@ type query struct {
 }
 type result struct {
 	Engine          string    `json:"engine"`
+	Disk            bool      `json:"disk,omitempty"`
 	Rows            int       `json:"rows"`
 	IndexNanos      int64     `json:"index_nanos"`
 	IndexRowsPerSec float64   `json:"index_rows_per_sec"`
 	IndexHeapBytes  uint64    `json:"index_heap_bytes"`
 	IndexHeapDelta  uint64    `json:"index_heap_delta_bytes"`
+	StoreBytes      int64     `json:"store_bytes,omitempty"`
 	WarmupLoops     int       `json:"warmup_loops"`
 	Queries         []qresult `json:"queries"`
 }
@@ -54,6 +57,8 @@ func main() {
 	queryPath := flag.String("queries", "benchdata/queries.jsonl", "queries JSONL")
 	fieldsCSV := flag.String("fields", "field_a,field_b,field_c", "comma-separated indexed fields")
 	loops := flag.Int("loops", 1000, "query loops")
+	disk := flag.Bool("disk", false, "persist the built index to disk and serve queries from a reopened, mmap-backed copy")
+	diskDir := flag.String("disk-dir", "", "directory for the on-disk segment store (defaults to a temp dir under -data's benchdata root)")
 	flag.Parse()
 	fields := split(*fieldsCSV)
 	runtime.GC()
@@ -99,6 +104,28 @@ func main() {
 		panic(err)
 	}
 	rows = int(stats.Indexed)
+	var storeBytes int64
+	if *disk {
+		dir := *diskDir
+		if dir == "" {
+			dir = filepath.Join(filepath.Dir(*dataPath), "lookupx-disk-store")
+		}
+		if err := os.RemoveAll(dir); err != nil {
+			panic(err)
+		}
+		store := lookup.FileMMapSegmentStore{Root: dir}
+		man, err := store.SaveIndex(context.Background(), "0", ix)
+		if err != nil {
+			panic(err)
+		}
+		ix.Close()
+		storeBytes = dirSize(man.Path)
+		diskIx, _, err := store.LoadIndex(context.Background(), "0", lookup.Config{Schema: lookup.Schema{Fields: schemaFields}, DisableSource: true, InitialCapacity: 1024, Clock: lookup.StaticClock{T: time.Unix(0, 0)}})
+		if err != nil {
+			panic(err)
+		}
+		ix = diskIx
+	}
 	idxNanos := time.Since(start).Nanoseconds()
 	runtime.GC()
 	var mem runtime.MemStats
@@ -175,9 +202,20 @@ func main() {
 	if mem.HeapAlloc > before.HeapAlloc {
 		heapDelta = mem.HeapAlloc - before.HeapAlloc
 	}
-	out := result{Engine: "lookupx", Rows: rows, IndexNanos: idxNanos, IndexRowsPerSec: float64(rows) / (float64(idxNanos) / 1e9), IndexHeapBytes: mem.HeapAlloc, IndexHeapDelta: heapDelta, WarmupLoops: warmupLoops, Queries: qr}
+	out := result{Engine: "lookupx", Disk: *disk, Rows: rows, IndexNanos: idxNanos, IndexRowsPerSec: float64(rows) / (float64(idxNanos) / 1e9), IndexHeapBytes: mem.HeapAlloc, IndexHeapDelta: heapDelta, StoreBytes: storeBytes, WarmupLoops: warmupLoops, Queries: qr}
 	b, _ := json.MarshalIndent(out, "", "  ")
 	fmt.Println(string(b))
+}
+
+func dirSize(dir string) int64 {
+	var total int64
+	_ = filepath.Walk(dir, func(_ string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
 }
 
 func split(s string) []string {

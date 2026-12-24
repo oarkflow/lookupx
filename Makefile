@@ -7,13 +7,16 @@ BENCH_DIR ?= benchdata
 DATASET := $(BENCH_DIR)/dataset.jsonl
 QUERIES := $(BENCH_DIR)/queries.jsonl
 LOOKUPX_RESULT ?= $(BENCH_DIR)/lookupx-result.json
+LOOKUPX_DISK_RESULT ?= $(BENCH_DIR)/lookupx-disk-result.json
+LOOKUPX_DISK_DIR ?= $(BENCH_DIR)/lookupx-disk-store
 LUCENE_RESULT ?= $(BENCH_DIR)/lucene-result.json
 ELASTIC_URL ?= http://localhost:9200
 ELASTIC_RESULT ?= $(BENCH_DIR)/elasticsearch-result.json
 
 .PHONY: help test bench bench-scale verify-search run example zip \
 	install-macos-tools install-mvn check-java check-mvn \
-	benchdata bench-lookupx bench-lucene bench-elasticsearch bench-compare bench-compare-elasticsearch bench-clean
+	benchdata bench-lookupx bench-lookupx-disk bench-lucene bench-elasticsearch \
+	bench-compare bench-compare-disk bench-compare-elasticsearch bench-clean
 
 help:
 	@echo "LookupX targets"
@@ -23,11 +26,13 @@ help:
 	@echo "  make verify-search        Run tests, allocation checks, race detector and vet"
 	@echo "  make install-mvn          Install Maven on macOS via Homebrew when missing"
 	@echo "  make benchdata ROWS=100000 FIELDS=term,group_id,date_key"
-	@echo "  make bench-lookupx        Run LookupX benchmark using shared JSONL data"
+	@echo "  make bench-lookupx        Run LookupX benchmark using shared JSONL data (in-memory)"
+	@echo "  make bench-lookupx-disk   Run LookupX benchmark persisted to and served from disk"
 	@echo "  make bench-lucene         Run Lucene benchmark using same JSONL data"
 	@echo "  make bench-elasticsearch  Run Elasticsearch benchmark using same JSONL data (ELASTIC_URL=...)"
 	@echo "  make bench-compare-elasticsearch  Run LookupX and Elasticsearch on the same generated data"
-	@echo "  make bench-compare        Generate data, run LookupX and Lucene, save JSON results"
+	@echo "  make bench-compare        Generate data, run LookupX (in-memory) and Lucene, save JSON results"
+	@echo "  make bench-compare-disk   Generate data, run LookupX (disk-backed) and Lucene, save JSON results"
 	@echo "  make bench-clean          Remove generated benchmark data/results"
 
 # Backward-compatible alias.
@@ -86,6 +91,15 @@ bench-lookupx: $(DATASET) $(QUERIES)
 		-fields $(FIELDS) \
 		-loops $(LOOPS) | tee $(LOOKUPX_RESULT)
 
+bench-lookupx-disk: $(DATASET) $(QUERIES)
+	go run ./cmd/benchlookupx \
+		-data $(DATASET) \
+		-queries $(QUERIES) \
+		-fields $(FIELDS) \
+		-loops $(LOOPS) \
+		-disk \
+		-disk-dir $(LOOKUPX_DISK_DIR) | tee $(LOOKUPX_DISK_RESULT)
+
 bench-lucene: check-java check-mvn $(DATASET) $(QUERIES)
 	cd bench/lucene && mvn -q compile exec:java \
 		-Dexec.args="--data ../../$(DATASET) --queries ../../$(QUERIES) --fields $(FIELDS) --loops $(LOOPS)" | tee ../../$(LUCENE_RESULT)
@@ -98,6 +112,16 @@ bench-compare: benchdata
 	$(MAKE) bench-lucene ROWS=$(ROWS) LOOPS=$(LOOPS) FIELDS=$(FIELDS) BENCH_DIR=$(BENCH_DIR)
 	@echo "LookupX result: $(LOOKUPX_RESULT)"
 	@echo "Lucene result:  $(LUCENE_RESULT)"
+
+# Like bench-compare, but LookupX persists its index to disk and serves
+# queries from a freshly reopened, mmap-backed copy instead of the
+# in-memory index it just built, for a like-for-like comparison against
+# Lucene's on-disk index.
+bench-compare-disk: benchdata
+	$(MAKE) bench-lookupx-disk ROWS=$(ROWS) LOOPS=$(LOOPS) FIELDS=$(FIELDS) BENCH_DIR=$(BENCH_DIR) LOOKUPX_DISK_RESULT=$(LOOKUPX_DISK_RESULT) LOOKUPX_DISK_DIR=$(LOOKUPX_DISK_DIR)
+	$(MAKE) bench-lucene ROWS=$(ROWS) LOOPS=$(LOOPS) FIELDS=$(FIELDS) BENCH_DIR=$(BENCH_DIR)
+	@echo "LookupX (disk) result: $(LOOKUPX_DISK_RESULT)"
+	@echo "Lucene result:         $(LUCENE_RESULT)"
 
 bench-compare-elasticsearch: benchdata
 	$(MAKE) bench-lookupx ROWS=$(ROWS) LOOPS=$(LOOPS) FIELDS=$(FIELDS) BENCH_DIR=$(BENCH_DIR)
