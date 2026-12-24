@@ -70,17 +70,17 @@ func TestVectorMetricsExactAndUpdate(t *testing.T) {
 		t.Fatal(err)
 	}
 	v := ix.VectorField("vec")
-	w := ix.BeginFast("a")
+	w := ix.BeginRow("a")
 	w.VectorH(v, []float64{1, 0})
 	if err := w.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	w = ix.BeginFast("b")
+	w = ix.BeginRow("b")
 	w.VectorH(v, []float64{0, 1})
 	if err := w.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	w = ix.BeginFast("c")
+	w = ix.BeginRow("c")
 	w.VectorH(v, []float64{2, 0})
 	if err := w.Commit(); err != nil {
 		t.Fatal(err)

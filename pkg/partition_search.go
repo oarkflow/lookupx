@@ -198,8 +198,9 @@ func SearchPartitionedPersistentResult(ctx context.Context, store PersistentStor
 	var grouped partitionLatestQuery
 	var cached []*Bitmap
 	if latest {
-		grouped = partitionLatestQuery{rule: rule, maxima: &groupMaxima{ids: make(map[string]int)}}
+		grouped = partitionLatestQuery{rule: rule, maxima: acquireGroupMaxima()}
 		cached = make([]*Bitmap, len(manifests))
+		defer releaseGroupMaxima(grouped.maxima)
 	}
 	if ranked && len(manifests) > 1 && count > 0 {
 		req.corpus = &scoreCorpus{df: make(map[scoreTerm]int), lengths: make(map[string]fieldLength)}

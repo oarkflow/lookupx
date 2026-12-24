@@ -254,7 +254,7 @@ func TestCompactionAndBatchRejection(t *testing.T) {
 	}
 	defer ix.Close()
 	sku, body := ix.FieldID("sku"), ix.FieldID("body")
-	bw := ix.BeginBatchFast()
+	bw := ix.BeginBatch()
 	w := bw.Begin("a")
 	w.Keyword(sku, "unique")
 	w.Text(body, "old value")

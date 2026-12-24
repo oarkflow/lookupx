@@ -30,6 +30,10 @@ func TestReusableSearchAllocations(t *testing.T) {
 		Bool{Must: []Query{term}, Filter: []Query{bound}},
 		Bool{Filter: []Query{term, bound}},
 		Bool{Filter: []Query{term, bound}, MustNot: []Query{Term{"kind", "blue"}}},
+		And{term, bound},
+		Or{term},
+		Not{Term{"kind", "blue"}},
+		Not{Range{Field: "price", GTE: 1000}},
 	} {
 		req := SearchRequest{Query: q, Limit: 8}
 		if n := testing.AllocsPerRun(100, func() {

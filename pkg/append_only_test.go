@@ -12,7 +12,7 @@ func TestAppendOnlySearchKeepsResultIDs(t *testing.T) {
 	}
 	code := ix.FieldID("code")
 	body := ix.FieldID("body")
-	if err := ix.UpsertFast("row-1", func(w *RowWriter) {
+	if err := ix.UpsertRow("row-1", func(w *RowWriter) {
 		w.Keyword(code, "ABC")
 		w.Text(body, "office visit")
 	}); err != nil {

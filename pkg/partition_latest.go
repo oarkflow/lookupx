@@ -3,6 +3,7 @@ package pkg
 import (
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // A latest-per-group rule must select dates across the whole dataset before
@@ -91,4 +92,26 @@ func (g *groupMaxima) record(key string, date float64) {
 	g.keys.WriteString(key)
 	g.ids[g.keys.String()[offset:]] = len(g.dates)
 	g.dates = append(g.dates, date)
+}
+
+// groupMaximaPool reuses a search's latest-per-group scratch state across
+// calls instead of allocating a fresh map, string builder and date slice on
+// every grouped query. The pool is scoped to one call to
+// SearchPartitionedPersistentResult: acquire before the first partition pass
+// and release once the merged result no longer needs it.
+var groupMaximaPool = sync.Pool{New: func() any { return &groupMaxima{ids: map[string]int{}} }}
+
+func acquireGroupMaxima() *groupMaxima { return groupMaximaPool.Get().(*groupMaxima) }
+
+func releaseGroupMaxima(g *groupMaxima) {
+	if g == nil {
+		return
+	}
+	if len(g.ids) > 4096 || g.keys.Cap() > 1<<20 {
+		return
+	}
+	clear(g.ids)
+	g.dates = g.dates[:0]
+	g.keys.Reset()
+	groupMaximaPool.Put(g)
 }

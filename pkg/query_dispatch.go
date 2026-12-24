@@ -67,7 +67,7 @@ func (ix *Index) SearchInto(req SearchRequest, dst []Hit) (Result, []Hit) {
 	if req.Profile {
 		started = time.Now()
 	}
-	res, h := ix.searchIntoFast(req, dst)
+	res, h := ix.dispatchQuery(req, dst)
 	if req.SkipTotal {
 		res.Total = -1
 	}
@@ -105,7 +105,7 @@ func queryName(q Query) string {
 	}
 }
 
-func (ix *Index) searchIntoFast(req SearchRequest, dst []Hit) (Result, []Hit) {
+func (ix *Index) dispatchQuery(req SearchRequest, dst []Hit) (Result, []Hit) {
 	start := int64(0)
 	if ix.cfg.CollectTook {
 		start = ix.clock.UnixNano()
@@ -133,17 +133,156 @@ func (ix *Index) searchIntoFast(req SearchRequest, dst []Hit) (Result, []Hit) {
 	case Terms, Fuzzy, CIDR:
 		return ix.unionSearch(req, dst, start)
 	case Range:
-		return ix.searchRangeIntoFast(q, req, dst, start)
+		return ix.evalRangeDirect(q, req, dst, start)
 	case Contains:
-		return ix.searchContainsIntoFast(q, req, dst, start)
+		return ix.evalContainsDirect(q, req, dst, start)
 	case Bool:
 		if _, ok := globalTermFromQuery(q); !ok {
-			return ix.searchBoolIntoFast(q, req, dst, start)
+			if len(q.Should) > 0 && len(q.Must)+len(q.Filter)+len(q.MustNot) == 0 && q.MinShouldMatch <= 1 && allTermClauses(q.Should) {
+				return ix.evalOrDirect(q.Should, req, dst, start)
+			}
+			return ix.evalBoolDirect(q, req, dst, start)
+		}
+	case And:
+		if len(q) > 0 {
+			return ix.evalBoolDirect(Bool{Filter: q}, req, dst, start)
+		}
+	case Or:
+		if allTermClauses(q) {
+			return ix.evalOrDirect(q, req, dst, start)
+		}
+	case Not:
+		switch q.Q.(type) {
+		case Term, Range:
+			return ix.evalNotDirect(q, req, dst, start)
 		}
 	case VectorQuery:
-		return ix.searchVectorIntoFast(q, req, dst, start)
+		return ix.evalVectorDirect(q, req, dst, start)
 	}
-	return ix.searchBitmapIntoFast(req.Query.eval(ix), req, dst, start)
+	return ix.collectFromBitmap(req.Query.eval(ix), req, dst, start)
+}
+
+func allTermClauses(clauses []Query) bool {
+	if len(clauses) == 0 {
+		return false
+	}
+	for _, c := range clauses {
+		if _, ok := c.(Term); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// evalOrDirect unions exact-term postings without allocating a new
+// Bitmap: it accumulates into the pooled Groupspace bitmap instead.
+func (ix *Index) evalOrDirect(clauses []Query, req SearchRequest, dst []Hit, start int64) (Result, []Hit) {
+	w := AcquireGroupspace()
+	defer ReleaseGroupspace(w)
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	bm := w.Bitmap
+	for _, c := range clauses {
+		t := c.(Term)
+		sf, ok := ix.fieldByNameLocked(t.Field)
+		if !ok {
+			continue
+		}
+		val := normalizeStringByKind(sf.special, t.Value, sf.opt.Lowercase)
+		if did, ok := sf.fi.unique[val]; ok {
+			bm.Add(did)
+		} else if did := sf.fi.termOne[val]; did != 0 {
+			bm.Add(did)
+		} else if b := sf.fi.terms[val]; b != nil {
+			bm.OrInPlace(b)
+		}
+	}
+	return ix.collectLocked(bm, 0, req, dst, start)
+}
+
+// evalNotDirect excludes a single Term or Range predicate while
+// iterating the index's own live bitmap, so no new Bitmap is allocated.
+func (ix *Index) evalNotDirect(q Not, req SearchRequest, dst []Hit, start int64) (Result, []Hit) {
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	dst = dst[:0]
+	total, skipped := 0, 0
+	if req.SkipTotal {
+		total = -1
+	}
+	var exclude func(id DocID) bool
+	switch v := q.Q.(type) {
+	case Term:
+		sf, ok := ix.fieldByNameLocked(v.Field)
+		if !ok {
+			exclude = func(DocID) bool { return false }
+		} else {
+			val := normalizeStringByKind(sf.special, v.Value, sf.opt.Lowercase)
+			fi := sf.fi
+			exclude = func(id DocID) bool { return ix.termHasLocked(fi, val, id) }
+		}
+	case Range:
+		min, hasMin, minInc := boundFloat(v.GTE, v.GT, true)
+		max, hasMax, maxInc := boundFloat(v.LTE, v.LT, false)
+		values := ix.numericDense[v.Field]
+		exists := ix.numericExists[v.Field]
+		exclude = func(id DocID) bool {
+			if exists == nil || int(id) >= len(values) || !exists.Has(id) {
+				return false
+			}
+			val := values[id]
+			if hasMin {
+				if minInc {
+					if val < min {
+						return false
+					}
+				} else if val <= min {
+					return false
+				}
+			}
+			if hasMax {
+				if maxInc {
+					if val > max {
+						return false
+					}
+				} else if val >= max {
+					return false
+				}
+			}
+			return true
+		}
+	default:
+		exclude = func(DocID) bool { return false }
+	}
+	visit := func(id DocID) bool {
+		if ix.isDeletedOrExpiredLocked(id) || exclude(id) {
+			return true
+		}
+		if !req.SkipTotal {
+			total++
+		}
+		if id <= req.AfterDocID {
+			return true
+		}
+		if skipped < req.Offset {
+			skipped++
+			return true
+		}
+		if len(dst) < req.Limit {
+			h := Hit{ID: ix.externalID(id), DocID: id, Score: 1}
+			if req.WithDocs {
+				h.Doc = ix.projectLocked(id, req.Projection)
+			}
+			dst = append(dst, h)
+		}
+		return !req.SkipTotal || len(dst) < req.Limit
+	}
+	if req.AfterDocID == 0 {
+		ix.live.Each(visit)
+	} else {
+		ix.live.EachAfter(req.AfterDocID, visit)
+	}
+	return Result{Total: total, Hits: dst, Took: ix.elapsed(start)}, dst
 }
 
 func (ix *Index) directPosting(field, value string, prefix bool, req SearchRequest, dst []Hit, start int64) (Result, []Hit) {
@@ -161,7 +300,7 @@ func (ix *Index) directPosting(field, value string, prefix bool, req SearchReque
 		one, bm = fi.prefixOne[v], fi.prefix[v]
 		if one == 0 && bm == nil && sf.opt.Kind == FieldText && v != "" {
 			ix.mu.RUnlock()
-			return ix.searchBitmapIntoFast(ix.prefixBitmap(field, value), req, dst, start)
+			return ix.collectFromBitmap(ix.prefixBitmap(field, value), req, dst, start)
 		}
 	} else {
 		v := normalizeStringByKind(sf.special, value, sf.opt.Lowercase)
@@ -174,7 +313,7 @@ func (ix *Index) directPosting(field, value string, prefix bool, req SearchReque
 	return ix.collectLocked(bm, one, req, dst, start)
 }
 
-func (ix *Index) searchBitmapIntoFast(bm *Bitmap, req SearchRequest, dst []Hit, start int64) (Result, []Hit) {
+func (ix *Index) collectFromBitmap(bm *Bitmap, req SearchRequest, dst []Hit, start int64) (Result, []Hit) {
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
 	return ix.collectLocked(bm, 0, req, dst, start)
@@ -256,7 +395,7 @@ func (ix *Index) CountTerm(field, value string) int {
 	return ix.countLiveLocked(bm)
 }
 
-func (ix *Index) searchRangeIntoFast(q Range, req SearchRequest, dst []Hit, start int64) (Result, []Hit) {
+func (ix *Index) evalRangeDirect(q Range, req SearchRequest, dst []Hit, start int64) (Result, []Hit) {
 	w := AcquireGroupspace()
 	defer ReleaseGroupspace(w)
 	var res Result
@@ -305,35 +444,35 @@ func (ix *Index) fieldByNameLocked(name string) (*schemaField, bool) {
 	return &ix.fieldList[id], true
 }
 
-// maxFastBoolClauses bounds the term/range/not clauses the allocation-free
+// maxDirectBoolClauses bounds the term/range/not clauses the allocation-free
 // Bool path handles with fixed-size stack arrays. Queries past the bound, or
 // with an unsupported clause shape, fall back to the general bitmap evaluator.
-const maxFastBoolClauses = 8
+const maxDirectBoolClauses = 8
 
-type fastRangeCheck struct {
+type rangePredicate struct {
 	values                         []float64
 	exists                         *Bitmap
 	min, max                       float64
 	hasMin, hasMax, minInc, maxInc bool
 }
-type fastTermCheck struct {
+type termPredicate struct {
 	fi  *fieldIndex
 	val string
 }
 
-func (ix *Index) searchBoolIntoFast(q Bool, req SearchRequest, dst []Hit, start int64) (Result, []Hit) {
+func (ix *Index) evalBoolDirect(q Bool, req SearchRequest, dst []Hit, start int64) (Result, []Hit) {
 	if len(q.Filter) == 1 && len(q.Must)+len(q.Should)+len(q.MustNot) == 0 {
 		if term, ok := q.Filter[0].(Term); ok {
 			return ix.directPosting(term.Field, term.Value, false, req, dst, start)
 		}
 	}
 	required := len(q.Must) + len(q.Filter)
-	if len(q.Should) != 0 || required == 0 || required > maxFastBoolClauses || len(q.MustNot) > maxFastBoolClauses {
+	if len(q.Should) != 0 || required == 0 || required > maxDirectBoolClauses || len(q.MustNot) > maxDirectBoolClauses {
 		bm := q.eval(ix)
-		return ix.searchBitmapIntoFast(bm, req, dst, start)
+		return ix.collectFromBitmap(bm, req, dst, start)
 	}
-	var termBuf [maxFastBoolClauses]Term
-	var rangeBuf [maxFastBoolClauses]Range
+	var termBuf [maxDirectBoolClauses]Term
+	var rangeBuf [maxDirectBoolClauses]Range
 	terms, ranges := termBuf[:0], rangeBuf[:0]
 	for _, clauses := range [2][]Query{q.Must, q.Filter} {
 		for _, c := range clauses {
@@ -344,21 +483,21 @@ func (ix *Index) searchBoolIntoFast(q Bool, req SearchRequest, dst []Hit, start 
 				ranges = append(ranges, v)
 			default:
 				bm := q.eval(ix)
-				return ix.searchBitmapIntoFast(bm, req, dst, start)
+				return ix.collectFromBitmap(bm, req, dst, start)
 			}
 		}
 	}
 	if len(terms) == 0 {
 		bm := q.eval(ix)
-		return ix.searchBitmapIntoFast(bm, req, dst, start)
+		return ix.collectFromBitmap(bm, req, dst, start)
 	}
-	var notBuf [maxFastBoolClauses]Term
+	var notBuf [maxDirectBoolClauses]Term
 	nots := notBuf[:0]
 	for _, c := range q.MustNot {
 		nt, ok := c.(Term)
 		if !ok {
 			bm := q.eval(ix)
-			return ix.searchBitmapIntoFast(bm, req, dst, start)
+			return ix.collectFromBitmap(bm, req, dst, start)
 		}
 		nots = append(nots, nt)
 	}
@@ -374,26 +513,26 @@ func (ix *Index) searchBoolIntoFast(q Bool, req SearchRequest, dst []Hit, start 
 		return Result{Hits: dst, Took: ix.elapsed(start)}, dst
 	}
 	mval := normalizeStringByKind(msf.special, terms[0].Value, msf.opt.Lowercase)
-	var otherBuf [maxFastBoolClauses]fastTermCheck
+	var otherBuf [maxDirectBoolClauses]termPredicate
 	others := otherBuf[:0]
 	for _, t := range terms[1:] {
 		sf, ok := ix.fieldByNameLocked(t.Field)
 		if !ok {
 			return Result{Hits: dst, Took: ix.elapsed(start)}, dst
 		}
-		others = append(others, fastTermCheck{sf.fi, normalizeStringByKind(sf.special, t.Value, sf.opt.Lowercase)})
+		others = append(others, termPredicate{sf.fi, normalizeStringByKind(sf.special, t.Value, sf.opt.Lowercase)})
 	}
-	var rangeChecksBuf [maxFastBoolClauses]fastRangeCheck
+	var rangeChecksBuf [maxDirectBoolClauses]rangePredicate
 	rchecks := rangeChecksBuf[:0]
 	for _, rg := range ranges {
 		min, hasMin, minInc := boundFloat(rg.GTE, rg.GT, true)
 		max, hasMax, maxInc := boundFloat(rg.LTE, rg.LT, false)
-		rchecks = append(rchecks, fastRangeCheck{
+		rchecks = append(rchecks, rangePredicate{
 			values: ix.numericDense[rg.Field], exists: ix.numericExists[rg.Field],
 			min: min, max: max, hasMin: hasMin, hasMax: hasMax, minInc: minInc, maxInc: maxInc,
 		})
 	}
-	var notChecksBuf [maxFastBoolClauses]fastTermCheck
+	var notChecksBuf [maxDirectBoolClauses]termPredicate
 	nchecks := notChecksBuf[:0]
 	for _, nt := range nots {
 		var fi *fieldIndex
@@ -402,7 +541,7 @@ func (ix *Index) searchBoolIntoFast(q Bool, req SearchRequest, dst []Hit, start 
 			fi = sf.fi
 			val = normalizeStringByKind(sf.special, nt.Value, sf.opt.Lowercase)
 		}
-		nchecks = append(nchecks, fastTermCheck{fi, val})
+		nchecks = append(nchecks, termPredicate{fi, val})
 	}
 	visit := func(id DocID) bool {
 		if ix.isDeletedOrExpiredLocked(id) {
@@ -488,7 +627,7 @@ func (ix *Index) termHasLocked(fi *fieldIndex, val string, id DocID) bool {
 	return false
 }
 
-func (ix *Index) searchContainsIntoFast(q Contains, req SearchRequest, dst []Hit, start int64) (Result, []Hit) {
+func (ix *Index) evalContainsDirect(q Contains, req SearchRequest, dst []Hit, start int64) (Result, []Hit) {
 	ix.mu.RLock()
 	if sf, ok := ix.fieldByNameLocked(q.Field); ok && sf.opt.Ngram {
 		v := normalize(q.Value, sf.opt.Lowercase)
@@ -502,7 +641,7 @@ func (ix *Index) searchContainsIntoFast(q Contains, req SearchRequest, dst []Hit
 		}
 	}
 	ix.mu.RUnlock()
-	return ix.searchBitmapIntoFast(q.eval(ix), req, dst, start)
+	return ix.collectFromBitmap(q.eval(ix), req, dst, start)
 }
 
 func parseCIDR4(s string) (uint32, int, bool) {
@@ -562,7 +701,7 @@ func parseIPv4(s string) (uint32, bool) {
 	return parts[0]<<24 | parts[1]<<16 | parts[2]<<8 | parts[3], true
 }
 
-func (ix *Index) searchVectorIntoFast(q VectorQuery, req SearchRequest, dst []Hit, start int64) (Result, []Hit) {
+func (ix *Index) evalVectorDirect(q VectorQuery, req SearchRequest, dst []Hit, start int64) (Result, []Hit) {
 	dst = dst[:0]
 	k := q.K
 	if k <= 0 {

@@ -49,7 +49,7 @@ type RowWriter struct {
 	batch    *BatchWriter
 }
 
-func (ix *Index) UpsertFast(id string, fn func(*RowWriter)) error {
+func (ix *Index) UpsertRow(id string, fn func(*RowWriter)) error {
 	if id == "" {
 		return errors.New("id required")
 	}
@@ -282,7 +282,7 @@ func (ix *Index) setNumericLocked(field string, did DocID, value float64) {
 	ix.numDirty[field] = true
 }
 
-func (ix *Index) BatchUpsertFast(ids []string, build func(i int, w *RowWriter)) error {
+func (ix *Index) BatchUpsertRows(ids []string, build func(i int, w *RowWriter)) error {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	for i, id := range ids {
@@ -299,7 +299,7 @@ func (ix *Index) BatchUpsertFast(ids []string, build func(i int, w *RowWriter)) 
 	return nil
 }
 
-func (ix *Index) SearchTermFast(fid FieldID, normalizedValue string, limit int, dst []Hit) []Hit {
+func (ix *Index) SearchTermByFieldID(fid FieldID, normalizedValue string, limit int, dst []Hit) []Hit {
 	dst = dst[:0]
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
@@ -326,7 +326,7 @@ func (ix *Index) SearchTermFast(fid FieldID, normalizedValue string, limit int, 
 	return dst
 }
 
-func (ix *Index) CountTermFast(fid FieldID, normalizedValue string) int {
+func (ix *Index) CountTermByFieldID(fid FieldID, normalizedValue string) int {
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
 	sf := ix.fieldByID(fid)
@@ -343,8 +343,8 @@ func (ix *Index) CountTermFast(fid FieldID, normalizedValue string) int {
 	return ix.countLiveLocked(fi.terms[normalizedValue])
 }
 
-// BeginFast starts a zero-allocation typed row upsert. The caller must call Commit.
-func (ix *Index) BeginFast(id string) RowWriter {
+// BeginRow starts a zero-allocation typed row upsert. The caller must call Commit.
+func (ix *Index) BeginRow(id string) RowWriter {
 	ix.mu.Lock()
 	return ix.stageLocked(id)
 }
@@ -373,7 +373,7 @@ type BatchWriter struct {
 	active bool
 }
 
-func (ix *Index) BeginBatchFast() BatchWriter { ix.mu.Lock(); return BatchWriter{ix: ix} }
+func (ix *Index) BeginBatch() BatchWriter { ix.mu.Lock(); return BatchWriter{ix: ix} }
 func (bw *BatchWriter) finish() error {
 	if bw.active {
 		bw.err = bw.ix.commitStagedLocked()
@@ -461,7 +461,7 @@ func (w *RowWriter) numberH(h NumericField, value float64) {
 	}
 }
 
-func (ix *Index) UpsertKeywordNumericFast(id string, skuH, tenantH KeywordField, priceH NumericField, sku, tenant string, price float64) error {
+func (ix *Index) UpsertKeywordNumericRow(id string, skuH, tenantH KeywordField, priceH NumericField, sku, tenant string, price float64) error {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	if err := ix.validateLookupHandles(skuH, tenantH, priceH); err != nil {
@@ -553,10 +553,10 @@ func (ix *Index) addVectorLocked(field string, did DocID, vec []float64) {
 	ann.Add(did, vec)
 }
 
-// BatchUpsertKeywordNumericFast indexes a common lookup row shape in one tight loop.
+// BatchUpsertKeywordNumericRows indexes a common lookup row shape in one tight loop.
 // It avoids RowWriter construction and method dispatch per field while keeping the
 // same correctness checks as the typed writer path.
-func (ix *Index) BatchUpsertKeywordNumericFast(ids, skus []string, skuH, tenantH KeywordField, priceH NumericField, tenant string, prices []float64) error {
+func (ix *Index) BatchUpsertKeywordNumericRows(ids, skus []string, skuH, tenantH KeywordField, priceH NumericField, tenant string, prices []float64) error {
 	if len(ids) != len(skus) || (prices != nil && len(prices) != len(ids)) {
 		return errors.New("ids/skus/prices length mismatch")
 	}

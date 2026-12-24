@@ -383,9 +383,9 @@ It reports only `BenchmarkIndexing/*` and `BenchmarkSearch/*`.
 - [x] Add custom `Clock` interface and `StaticClock` for deterministic, low-overhead tests/benchmarks.
 - [x] Add compiled `FieldID` lookup.
 - [x] Add compiled `KeywordField` and `NumericField` handles.
-- [x] Add zero-allocation `BeginFast` / `RowWriter` typed ingestion API.
-- [x] Add zero-allocation `BeginBatchFast` / `BatchWriter` batch ingestion API.
-- [x] Add direct no-callback `UpsertKeywordNumericFast` convenience hot path.
+- [x] Add zero-allocation `BeginRow` / `RowWriter` typed ingestion API.
+- [x] Add zero-allocation `BeginBatch` / `BatchWriter` batch ingestion API.
+- [x] Add direct no-callback `UpsertKeywordNumericRow` convenience hot path.
 - [x] Add dense numeric column storage with existence bitmap.
 - [x] Use dense numeric columns for range/sort/facet reads.
 - [x] Add normalized fast exact search/count APIs.
@@ -416,7 +416,7 @@ It reports only `BenchmarkIndexing/*` and `BenchmarkSearch/*`.
 - [x] Reworked `CollectTerm` to collect directly without routing through `EachTerm` callback wrapper.
 - [x] Changed default string column creation to only stored/facetable/special fields, reducing unnecessary map writes during fast keyword ingestion.
 - [x] Changed numeric storage to dense columns first, keeping numeric maps only for explicit facetable compatibility.
-- [x] Added `BatchUpsertKeywordNumericFast` specialized tight-loop batch indexer for common keyword + tenant + numeric lookup rows.
+- [x] Added `BatchUpsertKeywordNumericRows` specialized tight-loop batch indexer for common keyword + tenant + numeric lookup rows.
 - [x] Tuned ANN/HNSW default `EFSearch` and filtered-search candidate bounds to reduce vector query ns/op while preserving approximate graph traversal and reranking.
 - [x] Added complete examples: `examples/performance`, `examples/vector`, and `examples/filters`.
 

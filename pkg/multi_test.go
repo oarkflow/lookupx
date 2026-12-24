@@ -194,10 +194,10 @@ func TestMultiServerSearchSupportsCursorPagination(t *testing.T) {
 		}
 		return res.Code, response
 	}
-	// with_docs=false routes this through the hotpath fast path (searchBitmapIntoFast),
-	// which honors skip_total unconditionally like every other fast-path function;
-	// only the generic (slow) Search() path special-cases AfterDocID==0 to compute
-	// the total anyway, so Total stays -1 here.
+	// with_docs=false routes this through collectFromBitmap, which honors
+	// skip_total unconditionally like every other direct-dispatch evaluator;
+	// only the generic (uncached) Search() path special-cases AfterDocID==0
+	// to compute the total anyway, so Total stays -1 here.
 	status, first := search(`{"type":"all","limit":2,"skip_total":true,"verbose":true}`)
 	if status != http.StatusOK || first.Total != -1 || len(first.Hits) != 2 || first.Hits[0].DocID != 1 || first.Hits[1].DocID != 2 {
 		t.Fatalf("first page status=%d result=%+v", status, first)

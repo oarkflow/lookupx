@@ -656,7 +656,7 @@ sku := ix.KeywordField("sku")
 tenant := ix.KeywordField("tenant")
 price := ix.NumericField("price")
 
-w := ix.BeginFast("doc-1")
+w := ix.BeginRow("doc-1")
 w.KeywordHNormalized(sku, "sku-1")
 w.KeywordHNormalized(tenant, "orgware")
 w.FloatH(price, 99.50)
@@ -681,9 +681,9 @@ go test ./pkg -bench=. -benchmem
 
 The important hot-path benchmarks are:
 
-- `BenchmarkIndexing/FastUpsertKeywordNumeric`
-- `BenchmarkIndexing/FastUpsertTextLookup`
-- `BenchmarkIndexing/FastBatch100KeywordNumeric`
+- `BenchmarkIndexing/FieldHandleUpsertKeywordNumeric`
+- `BenchmarkIndexing/FieldHandleUpsertTextLookup`
+- `BenchmarkIndexing/FieldHandleBatch100KeywordNumeric`
 - `BenchmarkSearch/ExactUnique`
 - `BenchmarkSearch/TermsIN`
 - `BenchmarkSearch/Range`
@@ -700,7 +700,7 @@ For the lowest indexing overhead, use the specialized batch writer when your row
 sku := ix.KeywordField("sku")
 tenant := ix.KeywordField("tenant")
 price := ix.NumericField("price")
-err := ix.BatchUpsertKeywordNumericFast(ids, skus, sku, tenant, price, "orgware", prices)
+err := ix.BatchUpsertKeywordNumericRows(ids, skus, sku, tenant, price, "orgware", prices)
 ```
 
 The generic `Document` API remains available for flexibility. The fast APIs avoid dynamic map reads, interface conversion, repeated schema lookup, row-writer dispatch, unnecessary string-column writes, and numeric map writes.
@@ -722,7 +722,7 @@ This version isolates optimizations so vector/iterator tuning does not slow exac
 Implemented in the latest pass:
 
 - `hasDeletes` fast path: indexes without deletes skip delete bitmap checks in iterator/collector/search/count loops.
-- Direct dense numeric writes inside `BatchUpsertKeywordNumericFast`.
+- Direct dense numeric writes inside `BatchUpsertKeywordNumericRows`.
 - Batch tenant posting reuse: the batch loop resolves/promotes the tenant bitmap once and then writes directly.
 - Unsafe pre-sized bitmap writes for compiled ingestion paths where `InitialCapacity` covers the doc ID range.
 - Faster `CountTerm` path that uses `Bitmap.Count()` when there are no deletes and no TTL fields.

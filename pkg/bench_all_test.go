@@ -70,7 +70,7 @@ func disabledBenchmarkLookupOperations(b *testing.B) {
 			ix.EachTerm("sku", "sku-000777", func(string, DocID) bool { return true })
 		}
 	})
-	b.Run("CollectTermHotPath", func(b *testing.B) {
+	b.Run("CollectTermReusedBuffer", func(b *testing.B) {
 		dst := make([]string, 0, 3000)
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {

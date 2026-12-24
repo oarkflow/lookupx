@@ -1106,7 +1106,7 @@ func TupleQuery(term, groupID, date_key string) Query {
 // indexes with the composite accelerator use one direct key lookup instead of a
 // generic boolean intersection. If no composite accelerator exists, the query
 // falls back automatically to the generic TupleQuery path.
-func ParseLookupQuery(raw string) Query { return ParseLookupQueryFast(raw) }
+func ParseLookupQuery(raw string) Query { return parseLookupQueryComposite(raw) }
 
 // CompileLookupQuery validates URL-style field=value filters against the
 // active schema and compiles each value using the field's storage type.

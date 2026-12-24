@@ -55,7 +55,7 @@ func seedPerfIndex(b *testing.B, n int) *Index {
 }
 
 func BenchmarkIndexing(b *testing.B) {
-	b.Run("FastUpsertKeywordNumeric", func(b *testing.B) {
+	b.Run("FieldHandleUpsertKeywordNumeric", func(b *testing.B) {
 		ix, err := New(Config{DisableSource: true, CollectTook: false, Clock: StaticClock{T: time.Unix(1700000000, 0)}, InitialCapacity: b.N, Schema: Schema{Fields: map[string]FieldOptions{
 			"sku":    {Kind: FieldKeyword, Lookup: true, Lowercase: true, Unique: true},
 			"tenant": {Kind: FieldKeyword, Lookup: true, Lowercase: true},
@@ -77,7 +77,7 @@ func BenchmarkIndexing(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			id, sk := ids[i], skus[i]
-			if err := ix.UpsertKeywordNumericFast(id, skuH, tenantH, priceH, sk, "orgware", float64(i)); err != nil {
+			if err := ix.UpsertKeywordNumericRow(id, skuH, tenantH, priceH, sk, "orgware", float64(i)); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -105,7 +105,7 @@ func BenchmarkIndexing(b *testing.B) {
 			}
 		}
 	})
-	b.Run("FastUpsertTextLookup", func(b *testing.B) {
+	b.Run("FieldHandleUpsertTextLookup", func(b *testing.B) {
 		ix, err := New(Config{DisableSource: true, CollectTook: false, Clock: StaticClock{T: time.Unix(1700000000, 0)}, InitialCapacity: b.N, Schema: Schema{Fields: map[string]FieldOptions{
 			"title": {Kind: FieldText, Indexed: true, Lookup: true, Prefix: true, Ngram: true, Fuzzy: true, Lowercase: true, MinGram: 3, MaxGram: 4},
 			"sku":   {Kind: FieldKeyword, Lookup: true, Lowercase: true, Unique: true},
@@ -125,7 +125,7 @@ func BenchmarkIndexing(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			id, sk := ids[i], skus[i]
-			w := ix.BeginFast(id)
+			w := ix.BeginRow(id)
 			w.TextHNormalized(titleH, "fast go lookup engine")
 			w.KeywordHNormalized(skuH, sk)
 			if err := w.Commit(); err != nil {
@@ -133,7 +133,7 @@ func BenchmarkIndexing(b *testing.B) {
 			}
 		}
 	})
-	b.Run("FastBatch100KeywordNumeric", func(b *testing.B) {
+	b.Run("FieldHandleBatch100KeywordNumeric", func(b *testing.B) {
 		ix, err := New(Config{DisableSource: true, CollectTook: false, Clock: StaticClock{T: time.Unix(1700000000, 0)}, InitialCapacity: b.N * 100, Schema: Schema{Fields: map[string]FieldOptions{
 			"sku":    {Kind: FieldKeyword, Lookup: true, Lowercase: true, Unique: true},
 			"tenant": {Kind: FieldKeyword, Lookup: true, Lowercase: true},
@@ -164,7 +164,7 @@ func BenchmarkIndexing(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			ids, skus := batchesID[i], batchesSKU[i]
-			if err := ix.BatchUpsertKeywordNumericFast(ids, skus, skuH, tenantH, priceH, "orgware", nil); err != nil {
+			if err := ix.BatchUpsertKeywordNumericRows(ids, skus, skuH, tenantH, priceH, "orgware", nil); err != nil {
 				b.Fatal(err)
 			}
 		}

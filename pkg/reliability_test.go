@@ -97,11 +97,11 @@ func TestRejectedRowAndRestoredRanking(t *testing.T) {
 		}
 	}
 	fid := ix.FieldID("sku")
-	err := ix.UpsertFast("a", func(w *RowWriter) { w.Keyword(fid, "z") })
+	err := ix.UpsertRow("a", func(w *RowWriter) { w.Keyword(fid, "z") })
 	if err == nil || ix.Count(Term{"sku", "a"}) != 1 {
 		t.Error("rejected replacement lost previous row")
 	}
-	w := ix.BeginFast("invalid")
+	w := ix.BeginRow("invalid")
 	w.Keyword(fid, "z")
 	if w.Commit() == nil || ix.Stats().LiveDocs != 2 || ix.Stats().Docs != 2 {
 		t.Error("rejected fast row partially published")

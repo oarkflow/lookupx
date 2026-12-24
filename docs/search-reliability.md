@@ -63,6 +63,28 @@ A ranked `GlobalTerm` query with `Fuzzy: true` used to disable partition pruning
 
 The zero-allocation `Bool` query path previously handled only exactly one `Must` term plus at most one `Filter` range and one `MustNot` term; any other shape, including two or more `Filter` clauses, fell back to the general bitmap evaluator and allocated per search. It now accepts any mix of `Term` and `Range` clauses across `Must`/`Filter` (bounded to 8 clauses) and any number of `MustNot` terms, still driven by a single posting iteration with the rest checked inline.
 
+## Allocation-free And/Or/Not
+
+`And`, `Or`, `Not` and `Bool{Should: ...}` had no fast path at all — any use of them, even a two-clause `And{Term, Range}`, called the generic `Query.eval` tree (which allocates a fresh `*Bitmap` per node) and then ran the result through the bitmap collector, typically 4-16 allocations per search depending on shape. `dispatchQuery` now dispatches:
+
+- `And` to the same multi-clause `Bool` fast path as `Filter`, since the semantics are identical (all clauses required).
+- `Or` (and `Bool{Should: ...}` with `MinShouldMatch <= 1` and no `Must`/`Filter`/`MustNot`) to a pooled-bitmap union when every clause is a `Term`, falling back to the generic evaluator for any other clause shape.
+- `Not{Term}` and `Not{Range}` to a dedicated scan of the index's own live bitmap with the excluded predicate checked inline, so no new bitmap is built at all.
+
+This reaches 0 allocations for `And`, `Not`, and a single-clause `Or`. A multi-clause `Or`/`Should` union still costs one allocation per call: `Bitmap.OrInPlace` allocates a fresh merged slice when combining two sparse postings (`pkg/bitmap.go`), rather than reusing a pooled scratch buffer. That's a shared, correctness-sensitive data structure used throughout posting storage, not just this query path, so it was left alone rather than risk a structural change under time pressure — it's a known, small, bounded cost (one allocation regardless of result size), not a correctness issue.
+
+## Pooled grouping state for latest-per-group search
+
+A partitioned search using a `latestPerGroupQuery` (the DOS/group-by-date shape) built a fresh `map[string]int`, `strings.Builder` and `[]float64` on every call to track each group's maximum date across partitions (`groupMaxima` in `pkg/partition_latest.go`), even though that state never outlives the single `SearchPartitionedPersistentResult` call it was built for. It's now acquired from a pool and released at the end of that call (cleared, not freed, so the backing map/builder/slice are reused by the next grouped search), the same pattern `Groupspace` already used for single-partition searches. Measured on the three-partition, 5,000-row "configured charge lookup" benchmark, the DOS query (`term=office&work_item_uid=37&dos=2018-01-01`) dropped from 722 to 686 allocations and from 338,943 to 203,484 bytes per search — the map/builder/slice themselves, not the per-document bookkeeping, were the dominant cost.
+
+The two other allocation-heavy parts of that same query — materializing documents into a `Hit.Doc` map (string cloning out of mapped storage) and `Bool.eval` for the grouped-query wrapper, which the allocation-free dispatch in `pkg/query_dispatch.go` doesn't cover — are accepted, structural costs: returning documents must copy strings out of memory that search is about to unmap, and a `latestPerGroupQuery` wraps an arbitrary candidate query that search still needs to evaluate generically before grouping can apply. Both would need a different API shape (a document view bound to the result's lifetime; a dedicated grouped-query evaluator) to remove, not a pooling fix.
+
+## Composite, parallel and plan-cached query paths that already existed
+
+Three capabilities sometimes requested as new features are already implemented, under names that didn't make that obvious before this pass renamed the files: `TupleCompositeIndex` (`pkg/composite_index.go`) resolves a `(term, group_id, date_key)` tuple directly against an interned composite key instead of intersecting three separate bitmaps; `IndexParallelSQL` (`pkg/parallel_sql_source.go`) splits one SQL source into disjoint partitions and indexes them concurrently; and `QueryPlanCache` (`pkg/query_plan_cache.go`) caches a parsed `Query` by its raw lookup string so a repeated HTTP lookup doesn't re-parse it. Combined with this session's allocation-free `And`/`Or`/`Not`/`Bool` dispatch, a cached plan now also executes without allocating in the common shapes.
+
+What's still genuinely unimplemented, and deliberately not attempted here, is per-shard lock splitting (the index uses one `sync.RWMutex` guarding all fields): it would let concurrent writers to different fields stop serializing behind each other, but correctly partitioning every method that currently assumes a single consistent snapshot under one lock is a structural change with real correctness risk, not a bounded fix — it needs its own design pass, not a drive-by edit.
+
 ## Measurement
 
 `/v1/metrics` exposes per-index query counts, errors, slow queries (100 ms), estimates of p50/p95/p99 using power-of-two microsecond buckets, build rate, skipped rows, WAL sequence, replayed records and estimated partition cache bytes. Query counters are scoped to the active in-memory generation. Cache bytes exclude reclaimable mapped pages and temporary workspaces.
