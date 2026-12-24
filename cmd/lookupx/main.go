@@ -15,6 +15,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
+
+	"golang.org/x/term"
 
 	lookup "github.com/oarkflow/lookupx/pkg"
 
@@ -444,7 +447,7 @@ func startIndexProgress(ctx context.Context, mgr *lookup.MultiIndexManager, id s
 				if terminal {
 					line := fmt.Sprintf("\033[36m%s\033[0m  %-18s  %s rows seen  %s indexed  %s skipped  %s rows/s%s  %s elapsed",
 						spin[int(now.Unix())%len(spin)], id, formatProgressNumber(progress.Seen), formatProgressNumber(progress.Indexed), formatProgressNumber(progress.Skipped), formatProgressNumber(uint64(rate)), partition, formatProgressDuration(elapsed))
-					lookup.SetTerminalProgressLine(line)
+					lookup.SetTerminalProgressLine(fitTerminalLine(line, terminalWidth()))
 				}
 				if now.Sub(lastLog) >= 5*time.Second {
 					lookup.LogKV("index_load_progress", "index", id, "rows_seen", progress.Seen, "rows_indexed", progress.Indexed, "rows_skipped", progress.Skipped, "partition", progress.Partition, "completed_partitions", progress.Partitions, "current_partition_rows", progress.CurrentPartitionRows, "rows_per_second", fmt.Sprintf("%.1f", rate), "elapsed", elapsed.Round(time.Second))
@@ -465,6 +468,47 @@ func startIndexProgress(ctx context.Context, mgr *lookup.MultiIndexManager, id s
 		close(stop)
 		<-done
 	}
+}
+
+// terminalWidth returns the current terminal column count, or a safe
+// fallback when it can't be queried (not a TTY, or the ioctl fails).
+func terminalWidth() int {
+	if w, _, err := term.GetSize(int(os.Stderr.Fd())); err == nil && w > 0 {
+		return w
+	}
+	return 80
+}
+
+// fitTerminalLine truncates a progress line's visible text so it never
+// exceeds the terminal width. A line longer than the terminal wraps onto a
+// second row; the next redraw's leading "\r" then returns only to that
+// second row, leaving the first row's stale text on screen and making a
+// single updating status line look like several stacked ones.
+func fitTerminalLine(line string, width int) string {
+	limit := width - 1
+	if limit < 1 {
+		return line
+	}
+	visible := 0
+	cut := -1
+	for i := 0; i < len(line); {
+		if line[i] == 0x1b {
+			if end := strings.IndexByte(line[i:], 'm'); end >= 0 {
+				i += end + 1
+				continue
+			}
+		}
+		_, size := utf8.DecodeRuneInString(line[i:])
+		visible++
+		i += size
+		if visible == limit {
+			cut = i
+		}
+	}
+	if cut < 0 || visible <= limit {
+		return line
+	}
+	return line[:cut] + "\033[0m"
 }
 
 func formatProgressNumber(n uint64) string {

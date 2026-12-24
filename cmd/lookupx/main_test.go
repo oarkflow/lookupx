@@ -4,8 +4,41 @@ import (
 	lookup "github.com/oarkflow/lookupx/pkg"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"unicode/utf8"
 )
+
+func TestFitTerminalLineTruncatesVisibleWidthOnly(t *testing.T) {
+	colored := "\033[36m|\033[0m  idx  1,234 rows seen"
+	visibleLen := func(s string) int {
+		n := 0
+		for i := 0; i < len(s); {
+			if s[i] == 0x1b {
+				if end := strings.IndexByte(s[i:], 'm'); end >= 0 {
+					i += end + 1
+					continue
+				}
+			}
+			_, size := utf8.DecodeRuneInString(s[i:])
+			n++
+			i += size
+		}
+		return n
+	}
+	if got := fitTerminalLine(colored, 200); got != colored {
+		t.Fatalf("line narrower than width must be unchanged, got %q", got)
+	}
+	for _, width := range []int{2, 5, 10, 20} {
+		got := fitTerminalLine(colored, width)
+		if v := visibleLen(got); v > width-1 {
+			t.Fatalf("width=%d: visible length %d exceeds limit %d, line=%q", width, v, width-1, got)
+		}
+		if !strings.HasSuffix(got, "\033[0m") {
+			t.Fatalf("width=%d: truncated line must still reset color, got %q", width, got)
+		}
+	}
+}
 
 func TestCleanupPreservesPublishedAndResumablePartitions(t *testing.T) {
 	root := t.TempDir()
