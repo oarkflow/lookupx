@@ -26,6 +26,7 @@ type fieldIndex struct {
 	terms, prefix, suffix, ngram            map[string]*Bitmap
 	termOne, prefixOne, suffixOne, ngramOne map[string]DocID
 	positions                               map[string]map[DocID][]uint32
+	singles                                 map[string]*singlePosition
 	phrases                                 map[string]*Bitmap
 	phraseOne                               map[string]DocID
 	unique                                  map[string]DocID
@@ -1145,14 +1146,14 @@ func (ix *Index) searchAdvanced(req SearchRequest, dst []Hit, start int64) Resul
 	}
 	hits := dst[:0]
 	for _, sd := range ordered[from:to] {
-		h := Hit{ID: ix.externalID(sd.id), DocID: sd.id, Score: sd.score}
+		hits = append(hits, Hit{ID: ix.externalID(sd.id), DocID: sd.id, Score: sd.score})
+		h := &hits[len(hits)-1]
 		if req.WithDocs {
 			h.Doc = ix.projectLocked(sd.id, req.Projection)
 		}
 		if req.Explain {
 			h.Explanation = rp.explain(ix, sd.id)
 		}
-		hits = append(hits, h)
 	}
 	if req.Highlight != nil {
 		ix.applyHighlightsLocked(hits, req.Highlight, rp.highlightTerms())
@@ -1939,6 +1940,10 @@ func (ix *Index) indexDocLocked(id DocID, doc Document) {
 				seen := map[string]bool{}
 				for i, t := range toks {
 					terms[i] = t.Term
+					if opt.Phrase && t.Position != toks[0].Position+i {
+						// Gaps and same-position synonyms require positional matching.
+						fi.phrases, fi.phraseOne = nil, nil
+					}
 					addTerm(fi, t.Term, id, opt.Fuzzy)
 					if opt.Phrase {
 						addPos(fi, t.Term, id, uint32(posBase+t.Position))
@@ -2033,11 +2038,7 @@ func postingClone(m map[string]*Bitmap, one map[string]DocID, term string, max D
 	return NewBitmap()
 }
 
-func addTerm(fi *fieldIndex, term string, id DocID, fuzzy bool) {
-	if term == "" {
-		return
-	}
-	fi.gen++
+func (fi *fieldIndex) clearPatterns() {
 	if len(fi.patternCache) > 0 {
 		fi.patternCacheMu.Lock()
 		fi.patternCache = nil
@@ -2045,6 +2046,14 @@ func addTerm(fi *fieldIndex, term string, id DocID, fuzzy bool) {
 		fi.patternCacheBytes = 0
 		fi.patternCacheMu.Unlock()
 	}
+}
+
+func addTerm(fi *fieldIndex, term string, id DocID, fuzzy bool) {
+	if term == "" {
+		return
+	}
+	fi.gen++
+	fi.clearPatterns()
 	if b := fi.terms[term]; b != nil {
 		b.Add(id)
 		return
@@ -2086,14 +2095,6 @@ func addPosting(m map[string]*Bitmap, one map[string]DocID, term string, id DocI
 	one[term] = id
 }
 
-func addPos(fi *fieldIndex, term string, id DocID, pos uint32) {
-	pm := fi.positions[term]
-	if pm == nil {
-		pm = map[DocID][]uint32{}
-		fi.positions[term] = pm
-	}
-	pm[id] = append(pm[id], pos)
-}
 func addPhrases(fi *fieldIndex, toks []string, id DocID) {
 	if fi.phrases == nil {
 		return
@@ -2102,16 +2103,25 @@ func addPhrases(fi *fieldIndex, toks []string, id DocID) {
 	// short fields (titles, names). Long fields use positional phrase
 	// validation, which is correct without ~3 postings per token.
 	if len(toks) > 16 {
+		// An incomplete phrase dictionary would hide matches in long values.
+		fi.phrases, fi.phraseOne = nil, nil
 		return
 	}
 	// Index short exact phrases because they dominate search-as-you-type and common phrase queries.
 	// Longer/sloppy phrases still use positional validation.
-	for n := 2; n <= 4; n++ {
-		if len(toks) < n {
-			break
-		}
-		for i := 0; i+n <= len(toks); i++ {
-			addPosting(fi.phrases, fi.phraseOne, strings.Join(toks[i:i+n], "\x1f"), id, fi.capHint)
+	// Build overlapping keys incrementally. Existing postings can be
+	// looked up directly from the byte buffer without a string allocation.
+	var buf [128]byte
+	for i := 0; i+1 < len(toks); i++ {
+		key := append(buf[:0], toks[i]...)
+		for j := i + 1; j < len(toks) && j < i+4; j++ {
+			key = append(key, 0x1f)
+			key = append(key, toks[j]...)
+			if b := fi.phrases[string(key)]; b != nil {
+				b.AddUnsafe(id)
+			} else {
+				addPosting(fi.phrases, fi.phraseOne, string(key), id, fi.capHint)
+			}
 		}
 	}
 }
@@ -2244,7 +2254,7 @@ func (ix *Index) ngramBitmap(field, value string) *Bitmap {
 	if !opt.Ngram {
 		ix.mu.RUnlock()
 		// Dictionary substring scan: exact by construction.
-		return ix.dictPatternBitmap(field, func(t string) bool { return strings.Contains(t, value) }, 10000)
+		return ix.containsBitmap(field, value)
 	}
 	minGram := opt.MinGram
 	if minGram <= 0 {
@@ -2252,7 +2262,7 @@ func (ix *Index) ngramBitmap(field, value string) *Bitmap {
 	}
 	if len([]rune(value)) < minGram {
 		ix.mu.RUnlock()
-		return ix.dictPatternBitmap(field, func(t string) bool { return strings.Contains(t, value) }, 10000)
+		return ix.containsBitmap(field, value)
 	}
 	gs := grams(value, opt.MinGram, opt.MaxGram, nil)
 	var r *Bitmap
@@ -2282,6 +2292,31 @@ func (ix *Index) ngramBitmap(field, value string) *Bitmap {
 		r = ix.verifyContains(field, value, r)
 	}
 	return r
+}
+
+// containsBitmap caches matching postings, never pages. Ingestion invalidates
+// the field's bounded pattern cache. Callers own the returned bitmap.
+func (ix *Index) containsBitmap(field, value string) *Bitmap {
+	var out *Bitmap
+	key := "contains:" + value
+	ix.withTermKeys(field, func(fi *fieldIndex, keys []string) {
+		if out = fi.cachedPattern(key); out != nil {
+			return
+		}
+		out = NewBitmap()
+		for _, term := range keys {
+			if strings.Contains(term, value) {
+				out = ix.addTermPostingsLocked(fi, term, out)
+			}
+		}
+		if len(key) <= 256 {
+			fi.storePattern(key, out)
+		}
+	})
+	if out == nil {
+		return NewBitmap()
+	}
+	return out
 }
 
 // textTermPatternBitmap implements prefix, infix, and suffix patterns for text
@@ -2320,17 +2355,8 @@ func (ix *Index) textTermPatternBitmap(field, value string, match func(string, s
 		ix.mu.RUnlock()
 		ix.mu.Lock()
 		fi = ix.fields[field]
-		if fi != nil && (fi.termKeys == nil || fi.termKeysDirty) {
-			keys := make([]string, 0, len(fi.terms)+len(fi.termOne))
-			for term := range fi.termOne {
-				keys = append(keys, term)
-			}
-			for term := range fi.terms {
-				keys = append(keys, term)
-			}
-			sort.Strings(keys)
-			fi.termKeys = keys
-			fi.termKeysDirty = false
+		if fi != nil {
+			ix.ensureTermKeysLocked(fi)
 		}
 		ix.mu.Unlock()
 		ix.mu.RLock()
@@ -2350,14 +2376,10 @@ func (ix *Index) textTermPatternBitmap(field, value string, match func(string, s
 			if !match(term, value) {
 				continue
 			}
-			if id := fi.termOne[term]; id != 0 {
-				matched.Add(id)
-			} else if postings := fi.terms[term]; postings != nil {
-				matched = matched.OrInPlace(postings)
-			}
+			matched = ix.addTermPostingsLocked(fi, term, matched)
 		}
 	}
-	if cacheKey != "" {
+	if fi != nil && cacheKey != "" && len(cacheKey) <= 256 {
 		fi.storePattern(cacheKey, matched)
 	}
 	ix.mu.RUnlock()
@@ -2367,20 +2389,41 @@ func (ix *Index) textTermPatternBitmap(field, value string, match func(string, s
 func (fi *fieldIndex) cachedPattern(key string) *Bitmap {
 	fi.patternCacheMu.Lock()
 	b := fi.patternCache[key]
-	if b != nil {
-		b = b.Clone()
-	}
 	fi.patternCacheMu.Unlock()
-	return b
+	if b != nil {
+		return b.Clone()
+	}
+	return nil
+}
+
+func patternBytes(b *Bitmap) int {
+	return 8 * (len(b.words) + len(b.sparse))
 }
 
 func (fi *fieldIndex) storePattern(key string, bitmap *Bitmap) {
 	const maxCachedPatterns = 8
 	const maxPatternCacheBytes = 1 << 20
-	cacheSize := len(bitmap.words)*8 + len(bitmap.sparse)*4
+	// Cached postings are immutable. Choose their representation using
+	// the actual last ID, without the growth margin of mutable postings.
+	cacheSize := patternBytes(bitmap)
+	if n := len(bitmap.sparse); n > 0 {
+		cacheSize = min(cacheSize, 8*(int(bitmap.sparse[n-1]>>6)+1))
+	}
+	if cacheSize > maxPatternCacheBytes {
+		return
+	}
+	var clone *Bitmap
+	if cacheSize < patternBytes(bitmap) {
+		clone = &Bitmap{words: make([]uint64, cacheSize/8)}
+		for _, id := range bitmap.sparse {
+			clone.AddUnsafe(id)
+		}
+	} else {
+		clone = bitmap.Clone()
+	}
 	fi.patternCacheMu.Lock()
 	if old := fi.patternCache[key]; old != nil {
-		fi.patternCacheBytes -= len(old.words)*8 + len(old.sparse)*4
+		fi.patternCacheBytes -= patternBytes(old)
 		delete(fi.patternCache, key)
 		for i, existing := range fi.patternCacheOrder {
 			if existing == key {
@@ -2388,10 +2431,6 @@ func (fi *fieldIndex) storePattern(key string, bitmap *Bitmap) {
 				break
 			}
 		}
-	}
-	if cacheSize > maxPatternCacheBytes {
-		fi.patternCacheMu.Unlock()
-		return
 	}
 	if fi.patternCache == nil {
 		fi.patternCache = make(map[string]*Bitmap, maxCachedPatterns)
@@ -2401,11 +2440,10 @@ func (fi *fieldIndex) storePattern(key string, bitmap *Bitmap) {
 		oldBitmap := fi.patternCache[oldest]
 		delete(fi.patternCache, oldest)
 		if oldBitmap != nil {
-			fi.patternCacheBytes -= len(oldBitmap.words)*8 + len(oldBitmap.sparse)*4
+			fi.patternCacheBytes -= patternBytes(oldBitmap)
 		}
 		fi.patternCacheOrder = fi.patternCacheOrder[1:]
 	}
-	clone := bitmap.Clone()
 	fi.patternCache[key] = clone
 	fi.patternCacheOrder = append(fi.patternCacheOrder, key)
 	fi.patternCacheBytes += cacheSize

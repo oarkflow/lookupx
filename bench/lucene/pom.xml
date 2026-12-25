@@ -6,7 +6,7 @@
   <properties>
     <maven.compiler.source>17</maven.compiler.source>
     <maven.compiler.target>17</maven.compiler.target>
-    <lucene.version>9.11.1</lucene.version>
+    <lucene.version>10.4.0</lucene.version>
   </properties>
   <dependencies>
     <dependency><groupId>org.apache.lucene</groupId><artifactId>lucene-core</artifactId><version>${lucene.version}</version></dependency>

@@ -628,7 +628,7 @@ func (ix *Index) phraseMatchLocked(fi *fieldIndex, opt FieldOptions, field strin
 	lists := make([][]uint32, len(terms))
 	hasPositions := true
 	for i, t := range terms {
-		lists[i] = fi.positions[t][id]
+		lists[i] = fi.positionsAt(t, id)
 		if len(lists[i]) == 0 {
 			hasPositions = false
 			break
@@ -687,7 +687,7 @@ func positionsPhrase(fi *fieldIndex, id DocID, terms []string, slop int) bool {
 	}
 	lists := make([][]uint32, len(terms))
 	for i, t := range terms {
-		lists[i] = fi.positions[t][id]
+		lists[i] = fi.positionsAt(t, id)
 		if len(lists[i]) == 0 {
 			return false
 		}
@@ -762,7 +762,7 @@ func (ix *Index) proximityBitmap(field string, terms []string, slop int, ordered
 		for ti, t := range analyzed {
 			positions := []uint32(nil)
 			if fi != nil {
-				positions = fi.positions[t][id]
+				positions = fi.positionsAt(t, id)
 			}
 			if len(positions) == 0 {
 				text, _ := ix.docTextLocked(field, id)

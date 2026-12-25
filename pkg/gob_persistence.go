@@ -423,7 +423,7 @@ func (ix *Index) persistentDumpLocked() (*persistentDump, error) {
 		prefix, ps := copyBitmapMap(fi.prefix)
 		suffix, ss := copyBitmapMap(fi.suffix)
 		ngram, ns := copyBitmapMap(fi.ngram)
-		d.Fields[name] = fieldDump{Terms: terms, TermsSparse: ts, TermOne: copyMapStringDoc(fi.termOne), Prefix: prefix, PrefixSparse: ps, PrefixOne: copyMapStringDoc(fi.prefixOne), Suffix: suffix, SuffixSparse: ss, SuffixOne: copyMapStringDoc(fi.suffixOne), Ngram: ngram, NgramSparse: ns, NgramOne: copyMapStringDoc(fi.ngramOne), Unique: copyMapStringDoc(fi.unique), Exists: fi.exists.Words(ix.nextDocID), DocLengths: append([]uint32(nil), fi.docLengths...), TotalTokens: fi.totalTokens, Positions: copyPositions(fi.positions), ExtraTF: copyExtraTF(fi.extraTF)}
+		d.Fields[name] = fieldDump{Terms: terms, TermsSparse: ts, TermOne: copyMapStringDoc(fi.termOne), Prefix: prefix, PrefixSparse: ps, PrefixOne: copyMapStringDoc(fi.prefixOne), Suffix: suffix, SuffixSparse: ss, SuffixOne: copyMapStringDoc(fi.suffixOne), Ngram: ngram, NgramSparse: ns, NgramOne: copyMapStringDoc(fi.ngramOne), Unique: copyMapStringDoc(fi.unique), Exists: fi.exists.Words(ix.nextDocID), DocLengths: append([]uint32(nil), fi.docLengths...), TotalTokens: fi.totalTokens, Positions: fi.dumpPositions(true), ExtraTF: copyExtraTF(fi.extraTF)}
 	}
 	for k, v := range ix.numericDense {
 		d.NumericDense[k] = append([]float64(nil), v...)
@@ -519,7 +519,7 @@ func (ix *Index) writePersistentViewLocked(write func(*persistentDump) error) er
 		prefix, prefixSparse := bitmapMapView(fi.prefix)
 		suffix, suffixSparse := bitmapMapView(fi.suffix)
 		ngram, ngramSparse := bitmapMapView(fi.ngram)
-		d.Fields[name] = fieldDump{Terms: terms, TermsSparse: termsSparse, TermOne: fi.termOne, Prefix: prefix, PrefixSparse: prefixSparse, PrefixOne: fi.prefixOne, Suffix: suffix, SuffixSparse: suffixSparse, SuffixOne: fi.suffixOne, Ngram: ngram, NgramSparse: ngramSparse, NgramOne: fi.ngramOne, Unique: fi.unique, Exists: fi.exists.words, DocLengths: fi.docLengths, TotalTokens: fi.totalTokens, Positions: fi.positions, ExtraTF: fi.extraTF}
+		d.Fields[name] = fieldDump{Terms: terms, TermsSparse: termsSparse, TermOne: fi.termOne, Prefix: prefix, PrefixSparse: prefixSparse, PrefixOne: fi.prefixOne, Suffix: suffix, SuffixSparse: suffixSparse, SuffixOne: fi.suffixOne, Ngram: ngram, NgramSparse: ngramSparse, NgramOne: fi.ngramOne, Unique: fi.unique, Exists: fi.exists.words, DocLengths: fi.docLengths, TotalTokens: fi.totalTokens, Positions: fi.dumpPositions(false), ExtraTF: fi.extraTF}
 	}
 	for name, bm := range ix.numericExists {
 		d.NumericExists[name] = bm.words
@@ -683,6 +683,7 @@ func (ix *Index) restorePersistentDump(d *persistentDump) error {
 			fi.docLengths = fd.DocLengths
 			fi.totalTokens = fd.TotalTokens
 			fi.positions = fd.Positions
+			fi.singles = nil
 			fi.extraTF = fd.ExtraTF
 			if fi.extraTF == nil {
 				fi.extraTF = map[string]map[DocID]uint16{}
@@ -824,18 +825,6 @@ func (ix *Index) restorePersistentDump(d *persistentDump) error {
 	}
 	ex.mu.Unlock()
 	return nil
-}
-
-func copyPositions(in map[string]map[DocID][]uint32) map[string]map[DocID][]uint32 {
-	out := make(map[string]map[DocID][]uint32, len(in))
-	for term, docs := range in {
-		cloned := make(map[DocID][]uint32, len(docs))
-		for id, positions := range docs {
-			cloned[id] = append([]uint32(nil), positions...)
-		}
-		out[term] = cloned
-	}
-	return out
 }
 
 func copyExtraTF(in map[string]map[DocID]uint16) map[string]map[DocID]uint16 {

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/pprof"
 	"sort"
 	"strconv"
 	"strings"
@@ -34,6 +35,7 @@ type query struct {
 	OwnerID string            `json:"owner_id,omitempty"`
 }
 type result struct {
+	Prefetch        bool      `json:"prefetch,omitempty"`
 	Engine          string    `json:"engine"`
 	Disk            bool      `json:"disk,omitempty"`
 	Rows            int       `json:"rows"`
@@ -61,9 +63,26 @@ func main() {
 	queryPath := flag.String("queries", "benchdata/queries.jsonl", "queries JSONL")
 	fieldsCSV := flag.String("fields", "field_a,field_b,field_c", "comma-separated indexed fields")
 	loops := flag.Int("loops", 1000, "query loops")
+	rankPrefixes := flag.Bool("rank-prefixes", false, "use BM25 scoring instead of constant-score prefix filtering")
+	prefetch := flag.Bool("prefetch", false, "overlap source decoding with ordered bulk indexing")
 	disk := flag.Bool("disk", false, "persist the built index to disk and serve queries from a reopened, mmap-backed copy")
 	diskDir := flag.String("disk-dir", "", "directory for the on-disk segment store (defaults to a temp dir under -data's benchdata root)")
+	cpuProfile := flag.String("cpuprofile", "", "write indexing CPU profile to this file")
+	memProfile := flag.String("memprofile", "", "write post-index heap profile to this file")
 	flag.Parse()
+	if *loops < 1 {
+		panic("loops must be positive")
+	}
+	if *cpuProfile != "" {
+		f, err := os.Create(*cpuProfile)
+		if err != nil {
+			panic(err)
+		}
+		if err := pprof.StartCPUProfile(f); err != nil {
+			panic(err)
+		}
+		defer pprof.StopCPUProfile()
+	}
 	fields := split(*fieldsCSV)
 	runtime.GC()
 	var before runtime.MemStats
@@ -82,7 +101,8 @@ func main() {
 		}
 	}
 	schemaFields["__composite"] = lookup.FieldOptions{Kind: lookup.FieldKeyword, Lookup: true, Lowercase: true}
-	ix, err := lookup.New(lookup.Config{Schema: lookup.Schema{Fields: schemaFields}, DisableSource: true, InitialCapacity: 1024, Clock: lookup.StaticClock{T: time.Unix(0, 0)}})
+	initialCapacity := max(countLines(*dataPath), 1024)
+	ix, err := lookup.New(lookup.Config{Schema: lookup.Schema{Fields: schemaFields}, DisableSource: true, InitialCapacity: initialCapacity, Clock: lookup.StaticClock{T: time.Unix(0, 0)}})
 	if err != nil {
 		panic(err)
 	}
@@ -97,7 +117,7 @@ func main() {
 	start := time.Now()
 	rows := 0
 	src := jsonlSource{r: bufio.NewScanner(f), fields: fields, fieldIDs: fieldIDs, compositeFieldID: compositeFieldID}
-	stats, err := ix.IndexFrom(context.Background(), src, lookup.BulkOptions{Name: "bench", BatchSize: 65536, SkipBadRecords: true})
+	stats, err := ix.IndexFrom(context.Background(), src, lookup.BulkOptions{Prefetch: *prefetch, Name: "bench", BatchSize: 65536, SkipBadRecords: false})
 	if err != nil {
 		panic(err)
 	}
@@ -118,16 +138,29 @@ func main() {
 		}
 		ix.Close()
 		storeBytes = dirSize(man.Path)
-		diskIx, _, err := store.LoadIndex(context.Background(), "0", lookup.Config{Schema: lookup.Schema{Fields: schemaFields}, DisableSource: true, InitialCapacity: 1024, Clock: lookup.StaticClock{T: time.Unix(0, 0)}})
+		diskIx, _, err := store.LoadIndex(context.Background(), "0", lookup.Config{Schema: lookup.Schema{Fields: schemaFields}, DisableSource: true, InitialCapacity: initialCapacity, Clock: lookup.StaticClock{T: time.Unix(0, 0)}})
 		if err != nil {
 			panic(err)
 		}
 		ix = diskIx
 	}
 	idxNanos := time.Since(start).Nanoseconds()
+	if *cpuProfile != "" {
+		pprof.StopCPUProfile()
+	}
 	runtime.GC()
 	var mem runtime.MemStats
 	runtime.ReadMemStats(&mem)
+	if *memProfile != "" {
+		f, err := os.Create(*memProfile)
+		if err != nil {
+			panic(err)
+		}
+		if err := pprof.WriteHeapProfile(f); err != nil {
+			panic(err)
+		}
+		f.Close()
+	}
 
 	qs := readQueries(*queryPath)
 	qr := make([]qresult, 0, len(qs))
@@ -170,7 +203,14 @@ func main() {
 			query = lookup.Term{Field: "__composite", Value: strings.Join(vals, "\x1f")}
 		}
 		if q.OwnerID != "" {
-			query = lookup.Bool{Must: []lookup.Query{query}, Filter: []lookup.Query{lookup.Term{Field: "owner_id", Value: q.OwnerID}}}
+			owner := lookup.Term{Field: "owner_id", Value: q.OwnerID}
+			if q.Type == "prefix" && !*rankPrefixes {
+				// Lucene PrefixQuery is constant-score. Clear also uses FILTER
+				// for both clauses when a work item is supplied.
+				query = lookup.Bool{Filter: []lookup.Query{query, owner}}
+			} else {
+				query = lookup.Bool{Must: []lookup.Query{query}, Filter: []lookup.Query{owner}}
+			}
 		}
 		offset := 0
 		if q.Type == "page" {
@@ -209,9 +249,27 @@ func main() {
 	if mem.HeapAlloc > before.HeapAlloc {
 		heapDelta = mem.HeapAlloc - before.HeapAlloc
 	}
-	out := result{Engine: "lookupx", Disk: *disk, Rows: rows, IndexNanos: idxNanos, IndexRowsPerSec: float64(rows) / (float64(idxNanos) / 1e9), IndexHeapBytes: mem.HeapAlloc, IndexHeapDelta: heapDelta, StoreBytes: storeBytes, WarmupLoops: warmupLoops, Queries: qr}
+	out := result{Engine: "lookupx", Prefetch: *prefetch, Disk: *disk, Rows: rows, IndexNanos: idxNanos, IndexRowsPerSec: float64(rows) / (float64(idxNanos) / 1e9), IndexHeapBytes: mem.HeapAlloc, IndexHeapDelta: heapDelta, StoreBytes: storeBytes, WarmupLoops: warmupLoops, Queries: qr}
 	b, _ := json.MarshalIndent(out, "", "  ")
 	fmt.Println(string(b))
+}
+
+// countLines gives the index a realistic InitialCapacity so its maps and
+// bitmaps presize once instead of rehashing/growing across the whole load,
+// matching how a caller would configure it for a known-size import.
+func countLines(path string) int {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
+	n := 0
+	for sc.Scan() {
+		n++
+	}
+	return n
 }
 
 func dirSize(dir string) int64 {

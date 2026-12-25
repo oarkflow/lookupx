@@ -3,6 +3,7 @@ SHELL := /bin/bash
 ROWS ?= 100000
 LOOPS ?= 1000
 FIELDS ?= sku,title,body,category,price
+CPT_FIELDS ?= cpt_code,patient_status,event_dos,work_item_id,owner_id,client_proc_desc,category,price
 BENCH_DIR ?= benchdata
 DATASET := $(BENCH_DIR)/dataset.jsonl
 QUERIES := $(BENCH_DIR)/queries.jsonl
@@ -19,6 +20,8 @@ ZIP ?= lookupx.zip
 	benchdata bench-lookupx bench-lookupx-disk bench-lucene bench-elasticsearch \
 	bench-compare bench-compare-disk bench-compare-elasticsearch bench-verify bench-clean
 
+.PHONY: bench-compare-cpt
+
 help:
 	@echo "LookupX targets"
 	@echo "  make test                 Run Go tests"
@@ -30,6 +33,7 @@ help:
 	@echo "  make bench-compare        LookupX (memory) + Lucene on shared corpus"
 	@echo "  make bench-compare-disk   LookupX (persisted/reopened) + Lucene"
 	@echo "  make bench-verify         Verify top-K IDs match between runners (required)"
+	@echo "  make bench-compare-cpt    LookupX + Lucene across CPT autocomplete and general query types"
 	@echo "  make bench-elasticsearch  Elasticsearch runner (ELASTIC_URL=...)"
 	@echo "  make zip                  Allowlist ZIP (no secrets/local state)"
 	@echo "  make bench-clean          Remove generated benchmark data/results"
@@ -70,19 +74,17 @@ check-java:
 
 check-mvn: install-mvn
 
-$(DATASET) $(QUERIES):
-	python3 bench/gencorpus.py --rows $(ROWS) --out $(BENCH_DIR)
+benchdata:
+	go run ./cmd/benchgen -rows $(ROWS) -out $(BENCH_DIR) -fields $(FIELDS)
 
-benchdata: $(DATASET) $(QUERIES)
-
-bench-lookupx: $(DATASET) $(QUERIES)
+bench-lookupx: benchdata
 	go run ./cmd/benchlookupx \
 		-data $(DATASET) \
 		-queries $(QUERIES) \
 		-fields $(FIELDS) \
 		-loops $(LOOPS) | tee $(LOOKUPX_RESULT)
 
-bench-lookupx-disk: $(DATASET) $(QUERIES)
+bench-lookupx-disk: benchdata
 	go run ./cmd/benchlookupx \
 		-data $(DATASET) \
 		-queries $(QUERIES) \
@@ -91,11 +93,11 @@ bench-lookupx-disk: $(DATASET) $(QUERIES)
 		-disk \
 		-disk-dir $(LOOKUPX_DISK_DIR) | tee $(LOOKUPX_DISK_RESULT)
 
-bench-lucene: check-java check-mvn $(DATASET) $(QUERIES)
-	cd bench/lucene && mvn -q compile exec:java \
-		-Dexec.args="--data ../../$(DATASET) --queries ../../$(QUERIES) --fields $(FIELDS) --loops $(LOOPS)" | tee ../../$(LUCENE_RESULT)
+bench-lucene: check-java check-mvn benchdata
+	cd bench/lucene && MAVEN_OPTS=--add-modules=jdk.incubator.vector mvn -q compile exec:java \
+		-Dexec.args="--data $(abspath $(DATASET)) --queries $(abspath $(QUERIES)) --fields $(FIELDS) --loops $(LOOPS)" | tee $(abspath $(LUCENE_RESULT))
 
-bench-elasticsearch: $(DATASET) $(QUERIES)
+bench-elasticsearch: benchdata
 	go run ./cmd/benchelasticsearch -url $(ELASTIC_URL) -data $(DATASET) -queries $(QUERIES) -fields $(FIELDS) -loops $(LOOPS) | tee $(ELASTIC_RESULT)
 
 bench-compare: benchdata
@@ -118,8 +120,15 @@ bench-compare-elasticsearch: benchdata
 	@echo "LookupX result:       $(LOOKUPX_RESULT)"
 	@echo "Elasticsearch result: $(ELASTIC_RESULT)"
 
+bench-compare-cpt: ROWS = 10000
+bench-compare-cpt: check-java check-mvn
+	python3 bench/cpt_charge_master.py --rows $(ROWS) --out $(BENCH_DIR)
+	go run ./cmd/benchlookupx -data $(DATASET) -queries $(QUERIES) -fields $(CPT_FIELDS) -loops $(LOOPS) | tee $(LOOKUPX_RESULT)
+	cd bench/lucene && MAVEN_OPTS=--add-modules=jdk.incubator.vector mvn -q compile exec:java -Dexec.args="--data $(abspath $(DATASET)) --queries $(abspath $(QUERIES)) --fields $(CPT_FIELDS) --loops $(LOOPS)" | tee $(abspath $(LUCENE_RESULT))
+	python3 bench/verify.py $(LOOKUPX_RESULT) $(LUCENE_RESULT) --queries $(QUERIES)
+
 bench-verify:
-	python3 bench/verify.py $(LOOKUPX_RESULT) $(LUCENE_RESULT)
+	python3 bench/verify.py $(LOOKUPX_RESULT) $(LUCENE_RESULT) --queries $(QUERIES)
 
 bench-clean:
 	rm -rf $(BENCH_DIR)
@@ -130,7 +139,7 @@ test:
 # Go micro-benchmarks. -count=3 so benchstat can report variance:
 #   make bench > old.txt; make bench > new.txt; benchstat old.txt new.txt
 bench:
-	go test ./pkg -run '^$$' -bench . -benchmem -count=3
+	go test ./pkg -run '^$$' -bench . -benchtime=100ms -benchmem -count=3
 
 SCALE_ROWS ?= 10000,100000,1000000,2000000
 bench-scale:

@@ -252,6 +252,11 @@ func (f FileCheckpoint) Reset(ctx context.Context, name string) error {
 }
 
 type BulkOptions struct {
+	// Prefetch lets IndexFrom read up to one batch ahead (at most 65,536
+	// records). Use with replayable sources whose values remain immutable
+	// and whose Next honors cancellation. Reading may pass a failed batch.
+	// SourceTook measures time outside indexing, excluding overlapped work.
+	Prefetch          bool
 	Name              string
 	BatchSize         int
 	MaxBatchBytes     int64
@@ -346,6 +351,10 @@ func (ix *Index) IndexFrom(ctx context.Context, src Source, opt BulkOptions) (Bu
 			}
 		}
 	}
+	var cancel context.CancelFunc
+	if opt.Prefetch {
+		ctx, cancel = context.WithCancel(ctx)
+	}
 	var cur Cursor
 	var err error
 	if resumeAfter > 0 {
@@ -358,9 +367,17 @@ func (ix *Index) IndexFrom(ctx context.Context, src Source, opt BulkOptions) (Bu
 		cur, err = src.Open(ctx)
 	}
 	if err != nil {
+		if cancel != nil {
+			cancel()
+		}
 		return BulkStats{}, err
 	}
 	defer cur.Close()
+	if cancel != nil {
+		cur = prefetch(ctx, cur, opt.BatchSize, len(ix.fieldList))
+		defer cur.Close()
+		defer cancel()
+	}
 
 	rec := SourceRecord{Values: make([]SourceValue, 0, len(ix.fieldList))}
 	batch := make([]SourceRecord, 0, opt.BatchSize)
@@ -440,7 +457,11 @@ func (ix *Index) IndexFrom(ctx context.Context, src Source, opt BulkOptions) (Bu
 		batch = batch[:len(batch)+1]
 		slot := &batch[len(batch)-1]
 		slot.ID, slot.Seq = rec.ID, rec.Seq
-		slot.Values = append(slot.Values[:0], rec.Values...)
+		if opt.Prefetch {
+			slot.Values, rec.Values = rec.Values, slot.Values
+		} else {
+			slot.Values = append(slot.Values[:0], rec.Values...)
+		}
 		if len(batch) >= opt.BatchSize {
 			if err := flush(); err != nil {
 				return stats, err

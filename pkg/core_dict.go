@@ -40,7 +40,7 @@ func (ix *Index) withTermKeys(field string, fn func(fi *fieldIndex, keys []strin
 		ix.mu.RUnlock()
 		return
 	}
-	if fi.termKeys == nil || fi.termKeysDirty {
+	for fi.termKeys == nil || fi.termKeysDirty {
 		ix.mu.RUnlock()
 		ix.mu.Lock()
 		fi = ix.fields[field]
@@ -164,11 +164,12 @@ func (ix *Index) prefixClause(field, value string, boost float64) []scoreClause 
 	if toks := analyzeQueryTokens(opt, value); len(toks) > 0 {
 		v = toks[len(toks)-1].Term
 	}
-	terms := ix.dictTermsMatching(field, func(t string) bool { return strings.HasPrefix(t, v) }, 64)
-	clauses := make([]scoreClause, 0, len(terms))
-	for _, t := range terms {
-		clauses = append(clauses, scoreClause{field: field, terms: []string{t}, boost: boost * ix.fieldBoost(field)})
-	}
+	var clauses []scoreClause
+	ix.withTermKeys(field, func(_ *fieldIndex, keys []string) {
+		for i := sort.SearchStrings(keys, v); i < len(keys) && len(clauses) < 64 && strings.HasPrefix(keys[i], v); i++ {
+			clauses = append(clauses, scoreClause{field: field, terms: []string{keys[i]}, boost: boost * ix.fieldBoost(field)})
+		}
+	})
 	return clauses
 }
 
@@ -196,9 +197,7 @@ func (ix *Index) verifyContains(field, value string, candidates *Bitmap) *Bitmap
 	if !hasCol && !hasSource {
 		// No stored values: dictionary terms containing the substring are
 		// exact by construction.
-		return candidates.AndInPlace(ix.dictPatternBitmap(field, func(t string) bool {
-			return strings.Contains(t, v)
-		}, 10000))
+		return candidates.AndInPlace(ix.containsBitmap(field, v))
 	}
 	out := NewBitmap()
 	ix.mu.RLock()

@@ -24,7 +24,8 @@ from measured runs only; placeholders are marked as such.
 
 ## Fairness rules (all must hold before publishing a comparison)
 
-- **Same corpus and queries** for every engine (`bench/gencorpus.py`,
+- **Same corpus and queries** for every engine (`cmd/benchgen` or the
+  shared CPT fixture generator in `bench/scala/generate_fulltext_fixture.py`,
   fixed seed; state rows and seed).
 - **Equal fields and analysis:** `title`/`body` analyzed text,
   `sku`/`category` keyword, `price` numeric point, id stored. If one
@@ -36,8 +37,8 @@ from measured runs only; placeholders are marked as such.
   separate merged variant is reported; LookupX memory vs persisted mode
   labelled as such — a RAM directory is not "disk").
 - **Verified results:** every runner emits `top_ids`; run
-  `make bench-verify`. Exact/term/prefix/range/page ID sets must match;
-  ranked overlap is reported. A faster wrong answer loses.
+  `make bench-verify`. Page lengths and ordered IDs must match for every
+  query, including ranked queries. A faster wrong answer loses.
 - **Percentiles, not just averages:** p50/p95/p99 per query, plus QPS at
   stated concurrency when measured. Single-query average-only tables are
   not publishable.
@@ -68,11 +69,14 @@ Raw runner JSON lands in `benchdata/`; publish it with any results table.
 
 ## Results
 
-### Measured 2026-12-25 (shared VM, AMD EPYC, Go 1.27.4 — directional only)
+### Measured 2026-12-25 on a shared Core i9-13900K with Go 1.27.5
 
-No Java on the measurement VM, so **no Lucene comparison was run** and no
-"outperforms Lucene" claim is made. Run `make bench-compare` on a machine
-with Java 21 + Maven to fill the Lucene row under the fairness rules above.
+The [full report](bench/results/clear-fulltext-benchmark-2026-12-25.md)
+covers Clear, Lucene 10.4.0 and Elasticsearch 9.0.0. LookupX led Lucene
+in 28 of 28 warm p50 and p95 comparisons and 25 of 28 at p99. All 84
+paired pages matched in order under the documented merge policy. Lucene
+built the 1M index faster and used less peak process memory. These numbers
+come from synthetic data. Older measurements follow.
 
 **Go micro-benchmarks, 10k docs** (`-benchtime=300ms`, before = pre-overhaul
 code on the same VM/harness):

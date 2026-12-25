@@ -22,15 +22,16 @@ type row struct {
 	Fields map[string]string `json:"fields"`
 }
 type query struct {
-	Type   string            `json:"type"`
-	Name   string            `json:"name"`
-	Fields map[string]string `json:"fields"`
-	Field  string            `json:"field,omitempty"`
-	Value  string            `json:"value,omitempty"`
-	GTE    string            `json:"gte,omitempty"`
-	LTE    string            `json:"lte,omitempty"`
-	Offset int               `json:"offset,omitempty"`
-	Limit  int               `json:"limit"`
+	Type    string            `json:"type"`
+	Name    string            `json:"name"`
+	Fields  map[string]string `json:"fields"`
+	Field   string            `json:"field,omitempty"`
+	Value   string            `json:"value,omitempty"`
+	GTE     string            `json:"gte,omitempty"`
+	LTE     string            `json:"lte,omitempty"`
+	OwnerID string            `json:"owner_id,omitempty"`
+	Offset  int               `json:"offset,omitempty"`
+	Limit   int               `json:"limit"`
 }
 type qresult struct {
 	Name            string   `json:"name"`
@@ -112,9 +113,9 @@ func main() {
 		switch f {
 		case "event_date", "published_at":
 			typ = "date"
-		case "owner_id", "price", "price_amount":
+		case "price", "price_amount":
 			typ = "long"
-		case "title", "body", "description":
+		case "title", "body", "description", "client_proc_desc":
 			typ = "text"
 		}
 		props[f] = map[string]any{"type": typ}
@@ -154,7 +155,7 @@ func main() {
 		action, _ := json.Marshal(map[string]any{"index": map[string]string{"_index": *index, "_id": r.ID}})
 		docFields := map[string]any{"id": r.ID, "__composite": strings.Join(comp, "\x1f")}
 		for k, v := range r.Fields {
-			if k == "price" || k == "price_amount" || k == "owner_id" {
+			if k == "price" || k == "price_amount" {
 				if n, err := strconv.ParseFloat(v, 64); err == nil {
 					docFields[k] = n
 					continue
@@ -224,6 +225,12 @@ func main() {
 				vals[i] = strings.ToLower(q.Fields[f])
 			}
 			queryDSL = map[string]any{"term": map[string]any{"__composite": strings.Join(vals, "\x1f")}}
+		}
+		if q.OwnerID != "" {
+			queryDSL = map[string]any{"bool": map[string]any{
+				"must":   []any{queryDSL},
+				"filter": []any{map[string]any{"term": map[string]any{"owner_id": q.OwnerID}}},
+			}}
 		}
 		limit := q.Limit
 		if limit <= 0 {

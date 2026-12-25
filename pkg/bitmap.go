@@ -2,6 +2,7 @@ package lookupx
 
 import (
 	"math/bits"
+	"slices"
 	"sort"
 )
 
@@ -12,6 +13,11 @@ func shouldPromoteSparse(count int, max DocID) bool {
 	// number of uint64 words needed to cover max. A fixed 4096 threshold promoted
 	// medium-frequency text terms too early in million-row indexes.
 	words := int(max>>6) + 1
+	// Promote locally dense postings early when a bitset uses at most
+	// one third of the space. Keep small lists sparse as the index grows.
+	if count >= 512 && count >= 3*words {
+		return true
+	}
 	if words < sparseBitmapLimit {
 		words = sparseBitmapLimit
 	}
@@ -139,8 +145,8 @@ func (b *Bitmap) Has(id DocID) bool {
 		idx := int(id >> 6)
 		return idx < len(b.words) && (b.words[idx]&(1<<(id&63))) != 0
 	}
-	i := sort.Search(len(b.sparse), func(i int) bool { return b.sparse[i] >= id })
-	return i < len(b.sparse) && b.sparse[i] == id
+	_, found := slices.BinarySearch(b.sparse, id)
+	return found
 }
 func (b *Bitmap) Clone() *Bitmap {
 	if b == nil {
@@ -160,7 +166,13 @@ func (b *Bitmap) Count() int {
 		return len(b.sparse)
 	}
 	n := 0
-	for _, w := range b.words {
+	words := b.words
+	for len(words) >= 4 {
+		n += bits.OnesCount64(words[0]) + bits.OnesCount64(words[1]) +
+			bits.OnesCount64(words[2]) + bits.OnesCount64(words[3])
+		words = words[4:]
+	}
+	for _, w := range words {
 		n += bits.OnesCount64(w)
 	}
 	return n
@@ -304,6 +316,35 @@ func (b *Bitmap) AndInPlace(o *Bitmap) *Bitmap {
 		b.Reset()
 		return b
 	}
+	if !b.isDense() && !o.isDense() {
+		// Both lists are sorted. Merge similar sizes and probe the longer
+		// list for skewed inputs. Output never overtakes the read cursor on b.
+		small, large := b.sparse, o.sparse
+		if len(small) > len(large) {
+			small, large = large, small
+		}
+		out := b.sparse[:0]
+		probe := len(large)/len(small) > 16
+		for _, id := range small {
+			if probe {
+				i := sort.Search(len(large), func(i int) bool { return large[i] >= id })
+				large = large[i:]
+			} else {
+				for len(large) > 0 && large[0] < id {
+					large = large[1:]
+				}
+			}
+			if len(large) == 0 {
+				break
+			}
+			if large[0] == id {
+				out = append(out, id)
+				large = large[1:]
+			}
+		}
+		b.sparse = out
+		return b
+	}
 	if !b.isDense() {
 		out := b.sparse[:0]
 		for _, id := range b.sparse {
@@ -384,6 +425,35 @@ func (b *Bitmap) Each(fn func(DocID) bool) {
 				return
 			}
 			w &= w - 1
+		}
+	}
+}
+
+// eachFromOffset visits posting ranks [offset, count) in document order.
+func (b *Bitmap) eachFromOffset(offset int, fn func(DocID) bool) {
+	if !b.isDense() {
+		for _, id := range b.sparse[min(offset, len(b.sparse)):] {
+			if !fn(id) {
+				return
+			}
+		}
+		return
+	}
+	for wi, word := range b.words {
+		if offset > 0 {
+			if n := bits.OnesCount64(word); n <= offset {
+				offset -= n
+				continue
+			}
+			for ; offset > 0; offset-- {
+				word &= word - 1
+			}
+		}
+		for word != 0 {
+			if !fn(DocID(wi*64 + bits.TrailingZeros64(word))) {
+				return
+			}
+			word &= word - 1
 		}
 	}
 }

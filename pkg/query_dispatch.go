@@ -168,7 +168,8 @@ func (ix *Index) dispatchQuery(req SearchRequest, dst []Hit) (Result, []Hit) {
 	if req.PointInTime != "" || req.PostFilter != nil || len(req.Aggregations2) > 0 ||
 		len(req.Sort) > 0 || containsLimitQuery(req.Query) || hasNewAggTypes(req.Aggregations) ||
 		isSortCursor(req.SearchAfter) {
-		return ix.searchLimit(req, dst, start), dst
+		res := ix.searchLimit(req, dst, start)
+		return res, res.Hits
 	}
 	ranked := ix.queryMayScore(req.Query)
 	// Pure VectorQuery keeps the ANN fast path; vector inside a compound
@@ -394,11 +395,10 @@ func (ix *Index) collectLocked(bm *Bitmap, one DocID, req SearchRequest, dst []H
 			req.Offset--
 			return true
 		}
-		h := Hit{ID: ix.externalID(id), DocID: id, Score: 1}
+		dst = append(dst, Hit{ID: ix.externalID(id), DocID: id, Score: 1})
 		if req.WithDocs {
-			h.Doc = ix.projectLocked(id, req.Projection)
+			dst[len(dst)-1].Doc = ix.projectLocked(id, req.Projection)
 		}
-		dst = append(dst, h)
 		return len(dst) < req.Limit
 	}
 	if one != 0 {
@@ -412,7 +412,13 @@ func (ix *Index) collectLocked(bm *Bitmap, one DocID, req SearchRequest, dst []H
 		if !req.SkipTotal {
 			total = ix.countLiveLocked(bm)
 		}
-		if req.AfterDocID == 0 {
+		if req.Offset > 0 && req.AfterDocID == 0 && !ix.hasDeletes && !ix.hasTTL {
+			// Every posting is live. Skip whole words or seek directly into
+			// a sparse list without constructing the preceding page.
+			offset := req.Offset
+			req.Offset = 0
+			bm.eachFromOffset(offset, visit)
+		} else if req.AfterDocID == 0 {
 			bm.Each(visit)
 		} else {
 			bm.EachAfter(req.AfterDocID, visit)
@@ -460,47 +466,39 @@ func (ix *Index) CountTerm(field, value string) int {
 }
 
 func (ix *Index) evalRangeDirect(q Range, req SearchRequest, dst []Hit, start int64) (Result, []Hit) {
-	if req.SkipTotal {
-		// DocID-ordered scan with early termination once the page is full.
-		min, hasMin, minInc := boundFloat(q.GTE, q.GT, true)
-		max, hasMax, maxInc := boundFloat(q.LTE, q.LT, false)
-		ix.mu.RLock()
-		defer ix.mu.RUnlock()
-		values := ix.numericDense[q.Field]
-		exists := ix.numericExists[q.Field]
-		dst = dst[:0]
-		skipped := 0
-		if exists != nil {
-			exists.EachAfter(req.AfterDocID, func(id DocID) bool {
-				if ix.isDeletedOrExpiredLocked(id) || int(id) >= len(values) {
-					return true
-				}
-				v := values[id]
-				if hasMin && (v < min || !minInc && v == min) {
-					return true
-				}
-				if hasMax && (v > max || !maxInc && v == max) {
-					return true
-				}
-				if skipped < req.Offset {
-					skipped++
-					return true
-				}
-				h := Hit{ID: ix.externalID(id), DocID: id, Score: 1}
-				if req.WithDocs {
-					h.Doc = ix.projectLocked(id, req.Projection)
-				}
-				dst = append(dst, h)
-				return len(dst) < req.Limit
-			})
-		}
-		return Result{Total: -1, Hits: dst, Took: ix.elapsed(start)}, dst
-	}
-	w := AcquireGroupspace()
-	defer ReleaseGroupspace(w)
-	var res Result
 	min, hasMin, minInc := boundFloat(q.GTE, q.GT, true)
 	max, hasMax, maxInc := boundFloat(q.LTE, q.LT, false)
+	if req.SkipTotal {
+		ix.mu.RLock()
+		defer ix.mu.RUnlock()
+		values, exists := ix.numericDense[q.Field], ix.numericExists[q.Field]
+		dst = dst[:0]
+		skipped := 0
+		if exists == nil {
+			return Result{Total: -1, Hits: dst, Took: ix.elapsed(start)}, dst
+		}
+		exists.EachAfter(req.AfterDocID, func(id DocID) bool {
+			if ix.isDeletedOrExpiredLocked(id) || int(id) >= len(values) {
+				return true
+			}
+			v := values[id]
+			if hasMin && (v < min || !minInc && v == min) || hasMax && (v > max || !maxInc && v == max) {
+				return true
+			}
+			if skipped < req.Offset {
+				skipped++
+				return true
+			}
+			h := Hit{ID: ix.externalID(id), DocID: id, Score: 1}
+			if req.WithDocs {
+				h.Doc = ix.projectLocked(id, req.Projection)
+			}
+			dst = append(dst, h)
+			return len(dst) < req.Limit
+		})
+		return Result{Total: -1, Hits: dst, Took: ix.elapsed(start)}, dst
+	}
+	var res Result
 	ok := ix.withSortedNumericRead(q.Field, func(pairs []numPair) {
 		lo, hi := 0, len(pairs)
 		if hasMin {
@@ -522,6 +520,47 @@ func (ix *Index) evalRangeDirect(q Range, req SearchRequest, dst []Hit, start in
 		if hi < lo {
 			hi = lo
 		}
+		// The sorted column has one entry per document. For broad ranges
+		// without tombstones or expiry it gives the exact total, so only
+		// scan far enough in document order to fill a small first page.
+		// Fall back to the bitmap if matches cluster late in the column.
+		count := hi - lo
+		if !ix.hasTTL && !ix.hasDeletes && req.AfterDocID == 0 && req.Offset == 0 &&
+			req.Limit <= 256 && count >= 8*req.Limit && count >= len(pairs)/32 {
+			// Numeric columns can be sparse. Walk the existence mask in
+			// document order, with no callback or per-ID liveness checks.
+			values := ix.numericDense[q.Field]
+			budget := minInt(count, req.Limit*64)
+			dst = dst[:0]
+			for wi, word := range ix.numericExists[q.Field].words {
+				for word != 0 && budget > 0 {
+					id := DocID(wi*64 + bits.TrailingZeros64(word))
+					word &= word - 1
+					budget--
+					if id >= DocID(len(values)) {
+						continue
+					}
+					v := values[id]
+					if hasMin && (v < min || !minInc && v == min) || hasMax && (v > max || !maxInc && v == max) {
+						continue
+					}
+					h := Hit{ID: ix.externalID(id), DocID: id, Score: 1}
+					if req.WithDocs {
+						h.Doc = ix.projectLocked(id, req.Projection)
+					}
+					dst = append(dst, h)
+					if len(dst) == req.Limit {
+						res = Result{Total: count, Hits: dst, Took: ix.elapsed(start)}
+						return
+					}
+				}
+				if budget == 0 {
+					break
+				}
+			}
+		}
+		w := AcquireGroupspace()
+		defer ReleaseGroupspace(w)
 		if hi-lo > 32 {
 			w.Bitmap.promote(ix.nextDocID)
 		}
@@ -653,14 +692,28 @@ func (ix *Index) evalBoolDirect(q Bool, req SearchRequest, dst []Hit, start int6
 	var postBuf [maxDirectBoolClauses]resolvedTermPosting
 	posts := postBuf[:0]
 	driver := 0
-	for i, t := range terms {
+	for _, t := range terms {
 		sf, ok := ix.fieldByNameLocked(t.Field)
 		if !ok {
 			return Result{Hits: dst, Took: ix.elapsed(start)}, dst
 		}
-		posts = append(posts, ix.resolveTermPostingLocked(sf, t.Value))
-		if posts[i].count() < posts[driver].count() {
-			driver = i
+		p := ix.resolveTermPostingLocked(sf, t.Value)
+		if p.one == 0 && p.bm == nil {
+			return Result{Hits: dst, Took: ix.elapsed(start)}, dst
+		}
+		if p.one != 0 {
+			driver = len(posts)
+		}
+		posts = append(posts, p)
+	}
+	// A single ID can be checked directly. Counting every other posting
+	// first would scan entire tenant bitmaps just to test one bit.
+	if len(posts) > 1 && posts[driver].one == 0 {
+		smallest := posts[0].count()
+		for i := 1; i < len(posts) && smallest > 1; i++ {
+			if count := posts[i].count(); count < smallest {
+				driver, smallest = i, count
+			}
 		}
 	}
 	var rangeChecksBuf [maxDirectBoolClauses]rangePredicate
@@ -686,8 +739,12 @@ func (ix *Index) evalBoolDirect(q Bool, req SearchRequest, dst []Hit, start int6
 	// sparse postings is a pointer advance instead of binary search.
 	var postCursor [maxDirectBoolClauses]int
 	var notCursor [maxDirectBoolClauses]int
+	single := posts[driver].one != 0
 	hasCursor := func(posts []resolvedTermPosting, cursors *[maxDirectBoolClauses]int, i int, id DocID) bool {
 		r := posts[i]
+		if single {
+			return r.has(id)
+		}
 		if r.one != 0 {
 			return r.one == id
 		}

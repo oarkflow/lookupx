@@ -646,6 +646,52 @@ func (rp *resolvedPlan) highlightTerms() map[string][]string {
 	return out
 }
 
+// maxScorePage proves a page is final when its first hits all attain
+// the sum of the per-term maxima. DocID order then resolves every tie.
+// This is common for short titles and filtered autocomplete. On the
+// first lower score we fall back to the regular competitive heap.
+func (ix *Index) maxScorePage(rp *resolvedPlan, candidates *Bitmap, keep int) []scoredDoc {
+	if !rp.accumulable() || len(rp.clauses) > 4 || rp.plan.scale <= 0 {
+		return nil
+	}
+	var peaks [4]float64
+	bound := 0.0
+	for i := range rp.clauses {
+		rc := &rp.clauses[i]
+		rt := &rc.alts[0]
+		if rc.boost <= 0 || rt.idf <= 0 {
+			return nil
+		}
+		_, peak := rt.blockMaxNorms(ix)
+		peaks[i] = peak
+		bound += rc.boost * rt.idf * peak
+	}
+	bound *= rp.plan.scale
+	var page []scoredDoc
+	candidates.Each(func(id DocID) bool {
+		if ix.isDeletedOrExpiredLocked(id) {
+			return true
+		}
+		// All weights are positive. Require each term to attain its
+		// exact maximum before skipping the rest of the candidates.
+		for i := range rp.clauses {
+			rt := &rp.clauses[i].alts[0]
+			if !rt.contains(id) || rt.tfNorm(id) != peaks[i] {
+				return false
+			}
+		}
+		if page == nil {
+			page = make([]scoredDoc, 0, keep)
+		}
+		page = append(page, scoredDoc{id: id, score: bound})
+		return len(page) < keep
+	})
+	if len(page) == keep {
+		return page
+	}
+	return nil
+}
+
 // scoreCandidates scores the candidate bitmap with block-max pruning and
 // returns the top-keep hits in rank order plus the live total. Caller holds
 // at least the read lock.
@@ -653,6 +699,11 @@ func (ix *Index) scoreTopK(rp *resolvedPlan, candidates *Bitmap, keep int, after
 	// Large candidate sets: block-ordered exact pruning first, then
 	// single-pass accumulation; small sets keep the block-max path.
 	total := ix.countLiveLocked(candidates)
+	if after == nil && keep > 0 && keep <= 256 && total >= 4*keep && total >= 256 {
+		if page := ix.maxScorePage(rp, candidates, keep); page != nil {
+			return page, total
+		}
+	}
 	if total > 8192 {
 		if heap, _, ok := ix.scoreTopKBlockOrdered(rp, candidates, keep, after, total); ok {
 			return heap, total

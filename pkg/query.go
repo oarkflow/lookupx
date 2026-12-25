@@ -336,6 +336,23 @@ func (q Range) eval(ix *Index) *Bitmap { return ix.rangeBitmap(q.Field, q.GTE, q
 
 func evalQueryWithin(ix *Index, q Query, candidates *Bitmap) *Bitmap {
 	switch v := q.(type) {
+	case Term:
+		// Intersect the owned result with the indexed keyword posting
+		// directly. A selective prefix need not copy a large tenant bitmap.
+		if opt, ok := ix.cfg.Schema.Fields[v.Field]; ok && opt.Kind == FieldKeyword {
+			ix.mu.RLock()
+			defer ix.mu.RUnlock()
+			if sf, ok := ix.fieldByNameLocked(v.Field); ok {
+				p := ix.resolveTermPostingLocked(sf, v.Value)
+				if p.one == 0 {
+					return candidates.AndInPlace(p.bm)
+				}
+				if candidates.Has(p.one) && !ix.deleted.Has(p.one) {
+					return &Bitmap{sparse: []DocID{p.one}}
+				}
+				return NewBitmap()
+			}
+		}
 	case Range:
 		return ix.rangeBitmapWithin(v.Field, v.GTE, v.GT, v.LTE, v.LT, candidates)
 	case *Range:
@@ -410,6 +427,19 @@ func (q Bool) minShouldMatch() int {
 }
 
 func (q Bool) eval(ix *Index) *Bitmap {
+	// Intersect a prefix with a keyword without sorting two clauses
+	// or copying the keyword's posting. The score plan is independent.
+	if len(q.MustNot)+len(q.Should) == 0 && len(q.Must)+len(q.Filter) == 2 && len(q.Filter) > 0 {
+		first := q.Filter[0]
+		if len(q.Must) == 1 {
+			first = q.Must[0]
+		}
+		if prefix, ok := first.(Prefix); ok {
+			if term, ok := q.Filter[len(q.Filter)-1].(Term); ok {
+				return evalQueryWithin(ix, term, prefix.eval(ix))
+			}
+		}
+	}
 	var r *Bitmap
 	required := make([]Query, 0, len(q.Must)+len(q.Filter))
 	required = append(required, q.Must...)
@@ -437,7 +467,7 @@ func (q Bool) eval(ix *Index) *Bitmap {
 				for _, sq := range q.Should {
 					bm := sq.eval(ix)
 					if s == nil {
-						s = bm.Clone()
+						s = bm
 					} else {
 						s = s.OrInPlace(bm)
 					}

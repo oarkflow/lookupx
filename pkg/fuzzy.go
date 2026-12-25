@@ -18,6 +18,9 @@ func (fi *fieldIndex) putUnique(key string, id DocID, fuzzy bool) {
 	if fuzzy && fi.unique[key] == 0 {
 		fi.addFuzzyTerm(key)
 	}
+	fi.gen++
+	fi.termKeysDirty = true
+	fi.clearPatterns()
 	fi.unique[key] = id
 }
 

@@ -306,7 +306,7 @@ func (ix *Index) scoreTopKBlockOrdered(rp *resolvedPlan, candidates *Bitmap, kee
 	}
 	for wi := range walks {
 		cw := &walks[wi]
-		maxima := cw.rt.blockMaxNorms(ix)
+		maxima, _ := cw.rt.blockMaxNorms(ix)
 		for blk := 0; blk < nBlocks && blk < len(maxima); blk++ {
 			bounds[blk] += cw.weight * float64(maxima[blk])
 		}

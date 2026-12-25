@@ -3,7 +3,6 @@ package lookupx
 import (
 	"bytes"
 	"context"
-	"math/bits"
 	"sort"
 	"sync"
 	"unsafe"
@@ -31,6 +30,7 @@ type termCacheEntry struct {
 	extraOK bool
 	// blockMaxNorm[block] = max tfNorm over docs in block (idf-free).
 	blockMaxNorm []float32
+	maxNorm      float64
 	avgdl        float64
 	k1, b        float64
 }
@@ -131,60 +131,40 @@ func (rt *resolvedTerm) sortedExtra() []extraEntry {
 
 // blockMaxNorms returns per-128-doc-block maximum tfNorm for the term.
 // Caller holds at least the index read lock.
-func (rt *resolvedTerm) blockMaxNorms(ix *Index) []float32 {
+func (rt *resolvedTerm) blockMaxNorms(ix *Index) ([]float32, float64) {
 	c := cacheFor(rt.fi)
 	e := c.entry(rt.fi, rt.term)
 	c.mu.Lock()
 	if e.blockMaxNorm != nil && e.avgdl == rt.avgdl && e.k1 == rt.k1 && e.b == rt.b {
-		out := e.blockMaxNorm
+		out, peak := e.blockMaxNorm, e.maxNorm
 		c.mu.Unlock()
-		return out
+		return out, peak
 	}
 	c.mu.Unlock()
 
 	nBlocks := int(ix.nextDocID)/scoreBlockSize + 1
 	out := make([]float32, nBlocks)
-	docLengths := rt.fi.docLengths
-	norm := func(tf float64, id DocID) float64 {
-		dl := 1.0
-		if int(id) < len(docLengths) && docLengths[id] > 0 {
-			dl = float64(docLengths[id])
-		}
-		return tf * (rt.k1 + 1) / (tf + rt.k1*(1-rt.b+rt.b*dl/rt.avgdl))
-	}
-	visit := func(id DocID) {
-		if s := float32(norm(1, id)); int(id)/scoreBlockSize < len(out) && s > out[int(id)/scoreBlockSize] {
-			out[int(id)/scoreBlockSize] = s
-		}
+	// Keep the exact maximum for early termination. A rounded block
+	// bound cannot prove that two floating-point scores are tied.
+	peak := 0.0
+	visit := func(id DocID) bool {
+		score := rt.tfNorm(id)
+		peak = max(peak, score)
+		block := int(id) / scoreBlockSize
+		out[block] = max(out[block], float32(score))
+		return true
 	}
 	if rt.one != 0 {
 		visit(rt.one)
 	} else if rt.bm != nil {
-		if rt.bm.isDense() {
-			for wi, w := range rt.bm.words {
-				for w != 0 {
-					visit(DocID(wi*64 + bits.TrailingZeros64(w)))
-					w &= w - 1
-				}
-			}
-		} else {
-			for _, id := range rt.bm.sparse {
-				visit(id)
-			}
-		}
-	}
-	// tf>1 docs can exceed the tf=1 norm for their block.
-	for _, en := range rt.sortedExtra() {
-		if s := float32(norm(float64(en.tf), en.id)); int(en.id)/scoreBlockSize < len(out) && s > out[int(en.id)/scoreBlockSize] {
-			out[int(en.id)/scoreBlockSize] = s
-		}
+		rt.bm.Each(visit)
 	}
 	c.mu.Lock()
 	if e.gen == rt.fi.gen {
-		e.blockMaxNorm, e.avgdl, e.k1, e.b = out, rt.avgdl, rt.k1, rt.b
+		e.blockMaxNorm, e.maxNorm, e.avgdl, e.k1, e.b = out, peak, rt.avgdl, rt.k1, rt.b
 	}
 	c.mu.Unlock()
-	return out
+	return out, peak
 }
 
 // --- positions arena compaction ---
@@ -231,6 +211,9 @@ func PositionsHeapEstimate(fi *fieldIndex) int64 {
 	type span struct{ lo, hi uintptr }
 	var spans []span
 	var n int64
+	for _, single := range fi.singles {
+		n += int64(unsafe.Sizeof(*single)) + int64(cap(single.docs.words))*8 + int64(cap(single.docs.sparse))*int64(unsafe.Sizeof(DocID(0)))
+	}
 	for _, docs := range fi.positions {
 		n += 128 // outer map entry + inner map header/buckets base
 		for _, pos := range docs {

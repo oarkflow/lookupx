@@ -25,7 +25,9 @@ go run ./cmd/benchlookupx \
 
 ## Run Lucene
 
-Requires Java 17+ and Maven.
+Requires Java 21+ and Maven. Lucene is pinned to the same 10.4.0 version
+used by Clear FullTextDao. The runner reports per-query p50/p95/p99 and top
+IDs; its result pages can be checked with `bench/verify.py`.
 
 ```bash
 cd bench/lucene
@@ -63,8 +65,7 @@ and query manifest and reports load time, store/heap use, and query timings.
 - Same machine/JDK/Go environment.
 - Report indexing and query latency separately.
 
-Lucene uses `StringField` and `KeywordAnalyzer` to match LookupX exact lookup
-semantics. Do not compare LookupX exact lookup against Lucene full-text analyzed
+Lucene uses `StringField` for keywords and `StandardAnalyzer` for text. Do not compare LookupX exact lookup against Lucene full-text analyzed
 queries unless you also switch LookupX to text analysis mode.
 
 Elasticsearch is also queried through a precomputed exact composite keyword
@@ -83,7 +84,41 @@ in [`results/lookupx-vs-elasticsearch-2026-11-16.md`](results/lookupx-vs-elastic
 
 ## Charge master query-type benchmark
 
-`python3 bench/cpt_charge_master.py --out /tmp/lookupx-cpt-bench` projects the synthetic 10K fixture into the shared runner format and creates a common manifest for exact, prefix, substring, phrase, full-text, numeric range, date range, and offset-page searches. The three runners accept these query types and use the same input/manifest. A three-run report, raw results, setup, and caveats are in [`results/charge-master-10k-2026-11-16`](results/charge-master-10k-2026-11-16/README.md).
+`python3 bench/cpt_charge_master.py --out /tmp/lookupx-cpt-bench` generates a
+deterministic 10K fixture and a shared manifest for exact composite, exact,
+prefix, contains, phrase, OR text, numeric range, and offset page queries. Run
+both in-process engines and verify result sets with:
+
+```bash
+make bench-compare-cpt BENCH_DIR=/tmp/lookupx-cpt-10k ROWS=10000 LOOPS=1000
+make bench-compare-cpt BENCH_DIR=/tmp/lookupx-cpt-100k ROWS=100000 LOOPS=1000
+make bench-compare-cpt BENCH_DIR=/tmp/lookupx-cpt-1m ROWS=1000000 LOOPS=100
+```
+
+Elasticsearch accepts the same fixture and manifest when an 8.x/9.x service is
+available. It is measured over HTTP, so client-side percentiles include
+transport and JSON costs. Use `bench/verify.py` for the two in-process runner
+JSON outputs. It rejects missing queries, duplicate IDs, wrong page lengths
+and any difference in ordered IDs, including ranked searches. The synthetic
+manifest includes expected page lengths. Python 3.10 or newer is required.
+
+For the report, run three times per size with separate output directories,
+rotating the order of the runners. The Lucene runner uses LogDocMergePolicy
+so tied results retain input order with a single writer. Both engines
+break ties by internal document ID. Default Lucene merges can reorder
+equally scored hits. Keep the merge policy with any published results.
+
+To run Elasticsearch against the same generated 10K inputs, use a dedicated
+benchmark index. The command replaces that index.
+
+```bash
+go run ./cmd/benchelasticsearch -url http://localhost:9200 -index lookupx-cpt-bench \
+  -data /tmp/lookupx-cpt-10k/dataset.jsonl -queries /tmp/lookupx-cpt-10k/queries.jsonl \
+  -fields cpt_code,patient_status,event_dos,work_item_id,owner_id,client_proc_desc,category,price \
+  -loops 1000 > /tmp/lookupx-cpt-10k/elastic.json
+python3 bench/verify.py /tmp/lookupx-cpt-10k/lookupx-result.json /tmp/lookupx-cpt-10k/elastic.json \
+  --queries /tmp/lookupx-cpt-10k/queries.jsonl
+```
 
 ## Clear FullTextDao benchmark
 
@@ -97,7 +132,7 @@ python3 bench/scala/generate_fulltext_fixture.py --rows 10000 --out /tmp/lookupx
 go run ./cmd/benchlookupx \
   -data /tmp/lookupx-clear-bench/dataset.jsonl \
   -queries /tmp/lookupx-clear-bench/queries.jsonl \
-  -fields cpt_code,patient_status,event_dos,work_item_id,owner_id,client_proc_desc \
+  -fields cpt_code,patient_status,event_dos,work_item_id,owner_id,client_proc_desc,category,price \
   -loops 2000
 cd "$CLEAR_FULLTEXT_DIR"
 sbt -batch \
@@ -106,6 +141,8 @@ sbt -batch \
 ```
 
 The generator intentionally makes `owner_id` equal to `work_item_id` so the
-LookupX runner can apply the same work-item filter. Full results and the
+LookupX runner can apply the same work-item filter. The default uses constant
+scores for filtered prefixes. Add `-rank-prefixes` to the Go command to
+measure BM25 text prefixes separately. Full results and the
 correctness gate from the 2026-12-25 fixture run are in
 [`results/clear-fulltext-benchmark-2026-12-25.md`](results/clear-fulltext-benchmark-2026-12-25.md).

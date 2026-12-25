@@ -298,11 +298,26 @@ func (ix *Index) termPositions(field, term string) map[DocID][]spanInterval {
 	fi := ix.fields[field]
 	opt := ix.cfg.Schema.Fields[field]
 	var pos map[DocID][]uint32
+	var single *singlePosition
 	if fi != nil {
 		pos = fi.positions[term]
+		single = fi.singles[term]
 	}
-	if len(pos) > 0 {
-		out := make(map[DocID][]spanInterval, len(pos))
+	if len(pos) > 0 || single != nil {
+		n := len(pos)
+		if single != nil {
+			n += single.docs.Count()
+		}
+		out := make(map[DocID][]spanInterval, n)
+		if single != nil {
+			p := int(single.offset[0])
+			single.docs.Each(func(id DocID) bool {
+				if !ix.isDeletedOrExpiredLocked(id) {
+					out[id] = []spanInterval{{p, p}}
+				}
+				return true
+			})
+		}
 		for id, ps := range pos {
 			if ix.isDeletedOrExpiredLocked(id) {
 				continue

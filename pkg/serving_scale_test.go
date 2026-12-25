@@ -171,15 +171,20 @@ func BenchmarkConfiguredCatalogLookup(b *testing.B) {
 	}
 }
 func BenchmarkConfiguredChargeLookup(b *testing.B) {
-	c, err := LoadBCLConfig("../config/lookupx.bcl", nil)
-	if err != nil {
-		b.Fatal(err)
-	}
 	ctx := context.Background()
 	store := FileMMapSegmentStore{Root: b.TempDir()}
 	_ = ConfigurePartitionCache(256 << 20)
 	b.Cleanup(func() { _ = ConfigurePartitionCache(0); _ = ConfigurePartitionCache(256 << 20) })
-	cfg := c.Indexes[0].ToConfig()
+	cfg := Config{Schema: Schema{Fields: map[string]FieldOptions{
+		"code":           {Kind: FieldKeyword, Indexed: true, Stored: true, Lookup: true, Prefix: true, Lowercase: true},
+		"code_no_period": {Kind: FieldKeyword, Indexed: true, Lookup: true, Prefix: true, Lowercase: true},
+		"description":    {Kind: FieldText, Indexed: true, Stored: true, Lowercase: true, Prefix: true, TermSearch: true},
+		"fulltext":       {Kind: FieldText, Indexed: true, Lowercase: true, Prefix: true, TermSearch: true},
+		"owner_id":       {Kind: FieldKeyword, Indexed: true, Lookup: true, Lowercase: true},
+		"price_type":     {Kind: FieldKeyword, Indexed: true, Lookup: true, Lowercase: true},
+		"effective_date": {Kind: FieldTime, Indexed: true, Sortable: true},
+	}}}
+	cfg.LookupRules = []LookupRule{{Parameter: "ASOF", Field: "effective_date", Operator: "latest_gte", GroupBy: "code"}}
 	cfg.InitialCapacity = 5000
 	var mans []PersistentManifest
 	for i := 0; i < 3; i++ {

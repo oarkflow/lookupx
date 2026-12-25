@@ -190,7 +190,10 @@ func (w *RowWriter) text(fid FieldID, value string, normalized bool) {
 	if _, isSpec := analyzers[sf.opt.Analyzer].(AnalyzerSpec); isSpec || !hasNoSynonyms() || len(sf.opt.Synonyms) > 0 {
 		toks := analyzeTokens(sf.opt, v, false)
 		w.ix.tokens = w.ix.tokens[:0]
-		for _, tok := range toks {
+		for i, tok := range toks {
+			if sf.opt.Phrase && tok.Position != toks[0].Position+i {
+				sf.fi.phrases, sf.fi.phraseOne = nil, nil
+			}
 			w.ix.tokens = append(w.ix.tokens, tok.Term)
 			addTerm(sf.fi, tok.Term, w.did, sf.opt.Fuzzy)
 			if sf.opt.Phrase {

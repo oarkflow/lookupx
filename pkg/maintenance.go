@@ -173,13 +173,19 @@ func (ix *Index) compactFieldLocked(name string) {
 			}
 		}
 	}
+	for key, single := range fi.singles {
+		single.docs.andNot(ix.deleted)
+		if single.docs.Empty() {
+			delete(fi.singles, key)
+		}
+	}
 	for key, ids := range fi.positions {
 		for id := range ids {
 			if ix.deleted.Has(id) {
 				delete(ids, id)
 			}
 		}
-		if len(ids) == 0 {
+		if len(ids) == 0 && fi.singles[key] == nil {
 			delete(fi.positions, key)
 		}
 	}

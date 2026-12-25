@@ -92,7 +92,32 @@ func groupsQuery(field string, groups [][]string, operator string, msm, msmPerce
 }
 
 func (q Match) eval(ix *Index) *Bitmap {
-	return groupsQuery(q.Field, ix.matchGroups(q.Field, q.Text), q.Operator, q.MinShouldMatch, q.MinShouldMatchPercent).eval(ix)
+	groups := ix.matchGroups(q.Field, q.Text)
+	if strings.EqualFold(q.Operator, "and") || q.MinShouldMatch > 1 || q.MinShouldMatchPercent > 0 {
+		return groupsQuery(q.Field, groups, q.Operator, q.MinShouldMatch, q.MinShouldMatchPercent).eval(ix)
+	}
+	// OR needs just one owned union. Read each posting under the same
+	// lock instead of cloning every term (including synonym alternatives).
+	out := NewBitmap()
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	sf, ok := ix.fieldByNameLocked(q.Field)
+	if !ok {
+		return out
+	}
+	for _, group := range groups {
+		for _, term := range group {
+			p := ix.resolveTermPostingLocked(sf, term)
+			if p.one != 0 {
+				if !ix.deleted.Has(p.one) {
+					out.Add(p.one)
+				}
+			} else {
+				out.OrInPlace(p.bm)
+			}
+		}
+	}
+	return out
 }
 
 // MatchNone matches no documents.
