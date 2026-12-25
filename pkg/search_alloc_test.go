@@ -1,6 +1,6 @@
 //go:build !race
 
-package pkg
+package lookupx
 
 import (
 	"strconv"

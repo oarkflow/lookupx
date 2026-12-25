@@ -1,4 +1,4 @@
-package pkg
+package lookupx
 
 import (
 	"context"
@@ -13,11 +13,12 @@ import (
 
 // CSVFileDatasource streams a CSV file with header-row column binding.
 type CSVFileDatasource struct {
-	id       string
-	filePath string
-	idColumn string
-	bindings []CSVBinding
-	params   map[string]any
+	id           string
+	filePath     string
+	idColumn     string
+	bindings     []CSVBinding
+	targetFields []string // parallel to bindings: schema field per column
+	params       map[string]any
 }
 
 func init() {
@@ -37,17 +38,14 @@ func newCSVFileDatasource(config map[string]any, params map[string]any) (Datasou
 	}
 	idColumn := ConfigStringOr(config, "id_column", "id")
 
-	bindings, err := parseCSVBindings(config)
+	bindings, targets, err := parseCSVBindings(config)
 	if err != nil {
 		return nil, fmt.Errorf("csv %s: %w", id, err)
 	}
 
 	return &CSVFileDatasource{
-		id:       id,
-		filePath: filePath,
-		idColumn: idColumn,
-		bindings: bindings,
-		params:   params,
+		id: id, filePath: filePath, idColumn: idColumn,
+		bindings: bindings, targetFields: targets, params: params,
 	}, nil
 }
 
@@ -88,11 +86,12 @@ func (d *CSVFileDatasource) Open(ctx context.Context) (Cursor, error) {
 
 // JSONLFileDatasource streams a newline-delimited JSON file.
 type JSONLFileDatasource struct {
-	id       string
-	filePath string
-	idField  string
-	bindings []JSONBinding
-	params   map[string]any
+	id           string
+	filePath     string
+	idField      string
+	bindings     []JSONBinding
+	targetFields []string
+	params       map[string]any
 }
 
 func newJSONLFileDatasource(config map[string]any, params map[string]any) (Datasource, error) {
@@ -107,17 +106,14 @@ func newJSONLFileDatasource(config map[string]any, params map[string]any) (Datas
 	}
 	idField := ConfigStringOr(config, "id_field", "id")
 
-	bindings, err := parseJSONLBindings(config)
+	bindings, targets, err := parseJSONLBindings(config)
 	if err != nil {
 		return nil, fmt.Errorf("jsonl %s: %w", id, err)
 	}
 
 	return &JSONLFileDatasource{
-		id:       id,
-		filePath: filePath,
-		idField:  idField,
-		bindings: bindings,
-		params:   params,
+		id: id, filePath: filePath, idField: idField,
+		bindings: bindings, targetFields: targets, params: params,
 	}, nil
 }
 
@@ -173,71 +169,82 @@ func (c *fileClosingCursor) Close() error {
 }
 
 // parseCSVBindings parses the "columns" list from BCL config into CSVBinding values.
-func parseCSVBindings(config map[string]any) ([]CSVBinding, error) {
+func parseCSVBindings(config map[string]any) ([]CSVBinding, []string, error) {
 	list, err := ConfigList(config, "columns")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if list == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	out := make([]CSVBinding, 0, len(list))
+	targets := make([]string, 0, len(list))
 	for i, item := range list {
 		m, ok := item.(map[string]any)
 		if !ok {
-			return nil, fmt.Errorf("columns[%d] must be an object, got %T", i, item)
+			return nil, nil, fmt.Errorf("columns[%d] must be an object, got %T", i, item)
 		}
 		col, err := ConfigString(m, "column")
 		if err != nil {
-			return nil, fmt.Errorf("columns[%d]: %w", i, err)
+			return nil, nil, fmt.Errorf("columns[%d]: %w", i, err)
 		}
+		target := ConfigStringOr(m, "target_field", ConfigStringOr(m, "field", col))
 		kind := ConfigStringOr(m, "kind", "keyword")
 		normalized, _ := ConfigBool(m, "normalized")
 		layout := ConfigStringOr(m, "layout", "")
+		if err := validateValueKind(kind); err != nil {
+			return nil, nil, fmt.Errorf("columns[%d]: %w", i, err)
+		}
 		out = append(out, CSVBinding{
-			Column:     col,
-			Field:      FieldID(0), // resolved later
-			Kind:       parseValueKind(kind),
-			Normalized: normalized,
-			Layout:     layout,
+			Column: col, Field: InvalidFieldID, // resolved against schema before open
+			Kind: parseValueKind(kind), Normalized: normalized, Layout: layout,
 		})
+		targets = append(targets, target)
 	}
-	return out, nil
+	return out, targets, nil
 }
 
 // parseJSONLBindings parses the "columns" list from BCL config into JSONBinding values.
-func parseJSONLBindings(config map[string]any) ([]JSONBinding, error) {
+func parseJSONLBindings(config map[string]any) ([]JSONBinding, []string, error) {
 	list, err := ConfigList(config, "columns")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if list == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	out := make([]JSONBinding, 0, len(list))
+	targets := make([]string, 0, len(list))
 	for i, item := range list {
 		m, ok := item.(map[string]any)
 		if !ok {
-			return nil, fmt.Errorf("columns[%d] must be an object, got %T", i, item)
+			return nil, nil, fmt.Errorf("columns[%d] must be an object, got %T", i, item)
 		}
-		fieldName, err := ConfigString(m, "field")
-		if err != nil {
-			// Fall back to "column" key for consistency with SQL config.
-			fieldName, err = ConfigString(m, "column")
-			if err != nil {
-				return nil, fmt.Errorf("columns[%d]: %w", i, err)
-			}
+		// column = source JSON key, field/target_field = schema field.
+		// Legacy configs with only "field" mean source == target.
+		source := ConfigStringOr(m, "column", "")
+		target := ConfigStringOr(m, "target_field", ConfigStringOr(m, "field", ""))
+		if source == "" {
+			source = target
 		}
+		if target == "" {
+			target = source
+		}
+		if source == "" {
+			return nil, nil, fmt.Errorf("columns[%d]: column or field required", i)
+		}
+		fieldName := source
 		kind := ConfigStringOr(m, "kind", "keyword")
 		normalized, _ := ConfigBool(m, "normalized")
 		layout := ConfigStringOr(m, "layout", "")
+		if err := validateValueKind(kind); err != nil {
+			return nil, nil, fmt.Errorf("columns[%d]: %w", i, err)
+		}
 		out = append(out, JSONBinding{
-			FieldName:  fieldName,
-			Field:      FieldID(0), // resolved later
-			Kind:       parseValueKind(kind),
-			Normalized: normalized,
-			Layout:     layout,
+			FieldName: fieldName, Field: InvalidFieldID,
+			Kind: parseValueKind(kind), Normalized: normalized, Layout: layout,
 		})
+		targets = append(targets, target)
 	}
-	return out, nil
+	return out, targets, nil
 }

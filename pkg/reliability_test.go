@@ -1,10 +1,9 @@
-package pkg
+package lookupx
 
 import (
 	"context"
 	"fmt"
 	"path/filepath"
-	"strings"
 	"sync"
 	"testing"
 )
@@ -167,6 +166,23 @@ func TestConfiguredIndexSearchParity(t *testing.T) {
 	store := FileMMapSegmentStore{Root: t.TempDir()}
 	defer ConfigurePartitionCache(256 << 20)
 	_ = ConfigurePartitionCache(0)
+	docs := map[string][]Document{
+		"products": {
+			{"sku": "SKU-100", "title": "Office chair", "description": "Ergonomic office chair", "category": "furniture", "price": 199.0},
+			{"sku": "SKU-200", "title": "Desk lamp", "description": "Bright desk lamp", "category": "lighting", "price": 49.0},
+		},
+		"articles": {
+			{"title": "Office ergonomics", "body": "How to set up an office", "author": "ada"},
+			{"title": "Lamp design", "body": "Designing a bright lamp", "author": "grace"},
+		},
+	}
+	queries := map[string][]struct {
+		raw  string
+		want int
+	}{
+		"products": {{"term=office", 1}, {"term=sku&term_field=sku", 2}, {"category=furniture", 1}, {"term=offi", 1}},
+		"articles": {{"term=office", 1}, {"author=ada", 1}, {"term=lamp", 1}},
+	}
 	for _, id := range c.Indexes {
 		cfg := id.ToConfig()
 		cfg.InitialCapacity = 0
@@ -174,39 +190,17 @@ func TestConfiguredIndexSearchParity(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var recs []SourceRecord
-		for i, code := range []string{"99213", "A1234"} {
-			r := SourceRecord{ID: fmt.Sprint(i), Seq: uint64(i + 1)}
-			for _, ds := range c.Datasources {
-				if ds.ID != id.DatasourceID {
-					continue
-				}
-				for _, col := range ds.ResolveColumns() {
-					fid := ix.FieldID(col.FieldName)
-					switch col.FieldName {
-					case "code":
-						r.AddKeyword(fid, code, col.Normalized)
-					case "code_no_period":
-						r.AddKeyword(fid, strings.ToLower(code), col.Normalized)
-					case "description", "fulltext":
-						r.AddText(fid, "Office visit", col.Normalized)
-					case "effective_date":
-						r.AddUnixTime(fid, 1704067200)
-					}
-				}
+		for i, doc := range docs[id.ID] {
+			if err := ix.Upsert(fmt.Sprint(i), doc); err != nil {
+				t.Fatal(err)
 			}
-			recs = append(recs, r)
-		}
-		if _, err = ix.IndexFrom(ctx, SliceSource{Records: recs}, BulkOptions{}); err != nil {
-			t.Fatal(err)
 		}
 		man, err := store.SaveIndex(ctx, id.ID, ix)
 		if err != nil {
 			t.Fatal(err)
 		}
-
-		for _, raw := range []string{"term=99213", "term=99&term_field=code", "code=A1234", "term=offic"} {
-			q, err := ix.CompileDatasourceLookup(raw)
+		for _, tc := range queries[id.ID] {
+			q, err := ix.CompileDatasourceLookup(tc.raw)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -214,75 +208,61 @@ func TestConfiguredIndexSearchParity(t *testing.T) {
 			if e != nil {
 				t.Fatal(e)
 			}
-			want := 1
-			if raw == "term=offic" {
-				want = 2
-			}
-			if ix.Count(q) != want || res.Total != want {
-				t.Errorf("%s %s memory=%d disk=%d expected=%d", id.ID, raw, ix.Count(q), res.Total, want)
+			if ix.Count(q) != tc.want || res.Total != tc.want {
+				t.Errorf("%s %s memory=%d disk=%d expected=%d", id.ID, tc.raw, ix.Count(q), res.Total, tc.want)
 			}
 		}
-
 		ix.Close()
 	}
 }
 
-// Test all configured DOS rules using rows from different generations,
-// including ties at the maximum. The database query is intentionally untouched.
-func TestConfiguredDOSAcrossPartitions(t *testing.T) {
-	config, err := LoadBCLConfig("../config/lookupx.bcl", nil)
-	if err != nil {
-		t.Fatal(err)
+func TestLatestGteLookupRuleAcrossPartitions(t *testing.T) {
+	cfg := Config{
+		Schema: Schema{Fields: map[string]FieldOptions{
+			"code":           {Kind: FieldKeyword, Indexed: true, Stored: true, Lookup: true, Lowercase: true},
+			"effective_date": {Kind: FieldTime, Indexed: true, Stored: true, Sortable: true},
+		}},
+		LookupRules: []LookupRule{{Parameter: "ASOF", Field: "effective_date", Operator: "latest_gte", GroupBy: "code"}},
 	}
 	ctx := context.Background()
-	for _, idx := range config.Indexes {
-		cfg := idx.ToConfig()
-		if len(cfg.LookupRules) == 0 {
-			continue
+	router, e := New(cfg)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer router.Close()
+	rows := make([]SourceRecord, 4)
+	for j, day := range []int64{1577836800, 1704067200, 1640995200, 1704067200} {
+		r := &rows[j]
+		r.ID = fmt.Sprint(j)
+		r.Seq = uint64(j + 1)
+		r.AddKeyword(router.FieldID("code"), "A1234", false)
+		r.AddUnixTime(router.FieldID("effective_date"), day)
+	}
+	src := SliceSource{Records: rows}
+	if _, e = router.IndexFrom(ctx, src, BulkOptions{}); e != nil {
+		t.Fatal(e)
+	}
+	store := FileMMapSegmentStore{Root: t.TempDir()}
+	defer ConfigurePartitionCache(256 << 20)
+	_ = ConfigurePartitionCache(0)
+	built, e := BuildPartitionedPersistent(ctx, src, PartitionedBuildOptions{IndexID: "prices", Config: cfg, Store: store, RowsPerPartition: 2})
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, tc := range []struct {
+		date string
+		want int
+	}{{"2021-01-01", 2}, {"2024-01-01", 2}, {"2025-01-01", 0}} {
+		q, e := router.CompileDatasourceLookup("code=A1234&asof=" + tc.date)
+		if e != nil {
+			t.Fatal(e)
 		}
-		cfg.InitialCapacity = 0
-		t.Run(idx.ID, func(t *testing.T) {
-			router, e := New(cfg)
-			if e != nil {
-				t.Fatal(e)
-			}
-			defer router.Close()
-			rows := make([]SourceRecord, 4)
-			for j, day := range []int64{1577836800, 1704067200, 1640995200, 1704067200} {
-				r := &rows[j]
-				r.ID = fmt.Sprint(j)
-				r.Seq = uint64(j + 1)
-				r.AddKeyword(router.FieldID("code"), "A1234", false)
-				r.AddUnixTime(router.FieldID("effective_date"), day)
-			}
-			src := SliceSource{Records: rows}
-			if _, e = router.IndexFrom(ctx, src, BulkOptions{}); e != nil {
-				t.Fatal(e)
-			}
-			store := FileMMapSegmentStore{Root: t.TempDir()}
-			defer ConfigurePartitionCache(256 << 20)
-			_ = ConfigurePartitionCache(0)
-			built, e := BuildPartitionedPersistent(ctx, src, PartitionedBuildOptions{IndexID: idx.ID, Config: cfg, Store: store, RowsPerPartition: 2})
-			if e != nil {
-				t.Fatal(e)
-			}
-			for _, tc := range []struct {
-				date string
-				want int
-			}{{"2021-01-01", 2}, {"2024-01-01", 2}, {"2025-01-01", 0}} {
-				q, e := router.CompileDatasourceLookup("code=A1234&dos=" + tc.date)
-				if e != nil {
-					t.Fatal(e)
-				}
-				req := SearchRequest{Query: q, Limit: 10}
-				got, e := SearchPartitionedPersistentResult(ctx, store, built.Manifests, cfg, req, nil)
-				if e != nil || router.Count(q) != tc.want || got.Total != tc.want || len(got.Hits) != tc.want {
-					t.Fatalf("DOS %s memory %d partitioned %+v err %v", tc.date, router.Count(q), got, e)
-				}
-				if tc.want > 0 && (got.Hits[0].ID != "1" || got.Hits[1].ID != "3") {
-					t.Fatalf("wrong date selected: %v", got.Hits)
-				}
-			}
-		})
+		got, e := SearchPartitionedPersistentResult(ctx, store, built.Manifests, cfg, SearchRequest{Query: q, Limit: 10}, nil)
+		if e != nil || router.Count(q) != tc.want || got.Total != tc.want || len(got.Hits) != tc.want {
+			t.Fatalf("ASOF %s memory %d partitioned %+v err %v", tc.date, router.Count(q), got, e)
+		}
+		if tc.want > 0 && (got.Hits[0].ID != "1" || got.Hits[1].ID != "3") {
+			t.Fatalf("wrong date selected: %v", got.Hits)
+		}
 	}
 }

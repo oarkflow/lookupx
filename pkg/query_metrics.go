@@ -1,4 +1,4 @@
-package pkg
+package lookupx
 
 import (
 	"fmt"
@@ -48,7 +48,7 @@ func (ix *Index) writeMetrics(b *strings.Builder, info ManagedIndexInfo) {
 				}
 			}
 		}
-		fmt.Fprintf(b, "lookupx_index_query_latency_us{index=%q,quantile=\"0.%d\"} %d\n", info.ID, p, upper)
+		fmt.Fprintf(b, "lookupx_index_query_latency_us{index=\"%s\",quantile=\"0.%d\"} %d\n", escapeMetricLabel(info.ID), p, upper)
 	}
 	ix.mu.RLock()
 	seq, replayed := ix.walSeq, ix.replayed
@@ -63,11 +63,11 @@ func (ix *Index) writeMetrics(b *strings.Builder, info ManagedIndexInfo) {
 		}
 		servingPartitions.mu.Unlock()
 	}
-	fmt.Fprintf(b, "lookupx_index_queries_total{index=%q} %d\nlookupx_index_query_errors_total{index=%q} %d\nlookupx_index_slow_queries_total{index=%q} %d\n", info.ID, total, info.ID, m.failed.Load(), info.ID, m.slow.Load())
-	fmt.Fprintf(b, "lookupx_index_wal_sequence{index=%q} %d\nlookupx_index_wal_replayed_total{index=%q} %d\nlookupx_index_cache_bytes{index=%q} %d\n", info.ID, seq, info.ID, replayed, info.ID, cached)
+	fmt.Fprintf(b, "lookupx_index_queries_total{index=\"%s\"} %d\nlookupx_index_query_errors_total{index=\"%s\"} %d\nlookupx_index_slow_queries_total{index=\"%s\"} %d\n", escapeMetricLabel(info.ID), total, escapeMetricLabel(info.ID), m.failed.Load(), escapeMetricLabel(info.ID), m.slow.Load())
+	fmt.Fprintf(b, "lookupx_index_wal_sequence{index=\"%s\"} %d\nlookupx_index_wal_replayed_total{index=\"%s\"} %d\nlookupx_index_cache_bytes{index=\"%s\"} %d\n", escapeMetricLabel(info.ID), seq, escapeMetricLabel(info.ID), replayed, escapeMetricLabel(info.ID), cached)
 	var rate float64
 	if info.Progress.Took > 0 {
 		rate = float64(info.Progress.Indexed) / info.Progress.Took.Seconds()
 	}
-	fmt.Fprintf(b, "lookupx_index_rows_per_second{index=%q} %g\nlookupx_index_skipped_rows{index=%q} %d\n", info.ID, rate, info.ID, info.Progress.Skipped)
+	fmt.Fprintf(b, "lookupx_index_rows_per_second{index=\"%s\"} %g\nlookupx_index_skipped_rows{index=\"%s\"} %d\n", escapeMetricLabel(info.ID), rate, escapeMetricLabel(info.ID), info.Progress.Skipped)
 }

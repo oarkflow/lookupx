@@ -1,8 +1,10 @@
-package pkg
+package lookupx
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -35,16 +37,48 @@ func LoadServiceConfig(path string) (ServiceConfig, error) {
 	if err != nil {
 		return c, err
 	}
-	err = json.Unmarshal(b, &c)
-	return c, err
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&c); err != nil {
+		return c, err
+	}
+	return c, validateServiceConfig(c)
 }
+func validateServiceConfig(c ServiceConfig) error {
+	seen := map[string]bool{}
+	for _, ic := range c.Indexes {
+		if !ValidIndexID(ic.ID) {
+			return errors.New("invalid index id in service config")
+		}
+		if seen[ic.ID] {
+			return errors.New("duplicate index id in service config")
+		}
+		seen[ic.ID] = true
+		switch strings.ToLower(strings.TrimSpace(ic.Schema)) {
+		case "", "record", "tuple", "lookup":
+		default:
+			return errors.New("unknown schema in service config")
+		}
+		if ic.InitialCapacity < 0 {
+			return errors.New("initial_capacity must be >= 0")
+		}
+		if ic.Persistent {
+			return errors.New("persistent service indexes are not supported by BuildManagerFromConfig; use BCL config with disk storage")
+		}
+		if ic.Source.Driver != "" || ic.Source.DSN != "" || ic.Source.Table != "" {
+			return errors.New("service config SQL source is not wired by BuildManagerFromConfig; use BCL config")
+		}
+	}
+	return nil
+}
+
 func BuildManagerFromConfig(ctx context.Context, c ServiceConfig) (*MultiIndexManager, error) {
+	if err := validateServiceConfig(c); err != nil {
+		return nil, err
+	}
 	m := NewMultiIndexManager()
 	for _, ic := range c.Indexes {
 		schema := TupleLookupSchema()
-		if ic.Schema != "" && !strings.Contains(strings.ToLower(ic.Schema), "record") {
-			schema = TupleLookupSchema()
-		}
 		_, err := m.Register(IndexDefinition{ID: ic.ID, Config: Config{Schema: schema, DisableSource: true, InitialCapacity: ic.InitialCapacity, Clock: StaticClock{T: time.Unix(0, 0)}}})
 		if err != nil {
 			return nil, err

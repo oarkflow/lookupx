@@ -1,10 +1,11 @@
-package pkg
+package lookupx
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -60,6 +61,8 @@ type MultiIndexManager struct {
 	builds  sync.Map
 	mu      sync.RWMutex
 	indexes map[string]*ManagedIndex
+	aliases map[string]string
+	closed  map[string]bool
 }
 
 // RestorePersistent discovers every index directory with a CURRENT generation
@@ -77,7 +80,7 @@ func (m *MultiIndexManager) RestorePersistent(ctx context.Context, store FileSeg
 			continue
 		}
 		id := cleanIndexID(entry.Name())
-		if id == "" {
+		if !ValidIndexID(id) {
 			continue
 		}
 		if err := m.RestorePersistentIndex(ctx, store, id, Config{}); err != nil {
@@ -133,13 +136,13 @@ func (m *MultiIndexManager) RestorePersistentIndex(ctx context.Context, store Fi
 }
 
 func NewMultiIndexManager() *MultiIndexManager {
-	return &MultiIndexManager{indexes: make(map[string]*ManagedIndex)}
+	return &MultiIndexManager{indexes: make(map[string]*ManagedIndex), aliases: make(map[string]string), closed: make(map[string]bool)}
 }
 
 func (m *MultiIndexManager) Register(def IndexDefinition) (*ManagedIndex, error) {
 	id := cleanIndexID(def.ID)
-	if id == "" {
-		return nil, errors.New("index id required")
+	if !ValidIndexID(id) {
+		return nil, fmt.Errorf("%w: %q", ErrInvalidIndexID, def.ID)
 	}
 	if def.Config.Schema.Fields == nil {
 		return nil, errors.New("index schema required")
@@ -161,8 +164,8 @@ func (m *MultiIndexManager) Register(def IndexDefinition) (*ManagedIndex, error)
 
 func (m *MultiIndexManager) AddIndex(id string, ix *Index) error {
 	id = cleanIndexID(id)
-	if id == "" || ix == nil {
-		return errors.New("index id and index required")
+	if !ValidIndexID(id) || ix == nil {
+		return fmt.Errorf("%w: %q", ErrInvalidIndexID, id)
 	}
 	mi := &ManagedIndex{ID: id, Index: ix, Config: ix.cfg, Generation: 1}
 	m.mu.Lock()
@@ -179,8 +182,8 @@ func (m *MultiIndexManager) AddIndex(id string, ix *Index) error {
 // by integrations that infer a schema while loading a new index.
 func (m *MultiIndexManager) EnsureIndex(id string, cfg Config) (*ManagedIndex, bool, error) {
 	id = cleanIndexID(id)
-	if id == "" {
-		return nil, false, errors.New("index id required")
+	if !ValidIndexID(id) {
+		return nil, false, fmt.Errorf("%w: %q", ErrInvalidIndexID, id)
 	}
 	m.mu.RLock()
 	current := m.indexes[id]
@@ -206,7 +209,10 @@ func (m *MultiIndexManager) EnsureIndex(id string, cfg Config) (*ManagedIndex, b
 
 func (m *MultiIndexManager) Get(id string) (*Index, bool) {
 	m.mu.RLock()
-	mi := m.indexes[cleanIndexID(id)]
+	mi := m.indexes[m.resolveIDLocked(id)]
+	if mi != nil && m.closed[mi.ID] {
+		mi = nil
+	}
 	m.mu.RUnlock()
 	if mi == nil || mi.Index == nil {
 		return nil, false
@@ -230,7 +236,7 @@ func (m *MultiIndexManager) Remove(id string) bool {
 
 func (m *MultiIndexManager) Managed(id string) (*ManagedIndex, bool) {
 	m.mu.RLock()
-	mi := m.indexes[cleanIndexID(id)]
+	mi := m.indexes[m.resolveIDLocked(id)]
 	defer m.mu.RUnlock()
 	if mi == nil {
 		return nil, false
@@ -476,7 +482,9 @@ func latencyFromStats(stats BulkStats, took time.Duration, err error) IndexLaten
 func cleanIndexID(id string) string {
 	id = strings.TrimSpace(strings.ToLower(id))
 	id = strings.Trim(id, "/")
-	return id
+	// Clone: callers pass fh route params backed by reused buffers; using
+	// them as map keys without copying corrupts the maps.
+	return strings.Clone(id)
 }
 
 // MultiServer exposes operational APIs for many indexes.
@@ -491,11 +499,33 @@ type MultiServer struct {
 	ConfigPath            string
 	auth                  *adminAuth
 	configMu              sync.Mutex
-	WebDir                string // optional: directory to serve static frontend files
+	WebDir                string // optional: directory to serve static frontend files (overrides WebFS)
+	WebFS                 fs.FS  // optional: embedded web console (rooted at web/)
 	DataDir               string // persistent index root; defaults to LOOKUPX_DATA_DIR or data/indexes
 	Storage               string // "memory" (default) or "disk"; disk persists after reload
 	Requests              uint64
 	metrics               *fhmetrics.Metrics
+	// AllowPrivateDatasources permits datasource egress to private/loopback
+	// targets (local dev). Default false: SSRF guard denies them.
+	AllowPrivateDatasources bool
+	// CORSOrigins enables CORS for these origins (empty = no CORS).
+	CORSOrigins []string
+	// SetupToken, when set, is required to claim first-run admin setup.
+	// When empty and setup is pending, one is generated and logged once.
+	SetupToken string
+	// RateLimitPerMinute caps API requests per API key + IP (0 = default 600,
+	// negative = disabled).
+	RateLimitPerMinute int
+	// Ready reports index warm-up completion for /readyz. Nil = ready when
+	// the manager exists. Set by cmd/lookupx during startup warm-up.
+	Ready       func() bool
+	idempotency idempotencyStore
+	// percolatorStore holds per-index registered percolator queries
+	// (process-local; see pkg/http_wire.go).
+	percolatorOnce  sync.Once
+	percolatorStore *percolatorStore
+	auditMu         sync.Mutex
+	auditLog        []map[string]any
 }
 
 // wireQueryShape returns query structure without values, which can contain
@@ -561,6 +591,7 @@ func (s *MultiServer) persistManagedIndex(ctx context.Context, id string) (Persi
 
 type CreateIndexRequest struct {
 	ID          string      `json:"id"`
+	Replace     bool        `json:"replace,omitempty"`
 	Schema      string      `json:"schema,omitempty"`
 	Config      Config      `json:"config"`
 	BulkOptions BulkOptions `json:"bulk_options"`
@@ -580,12 +611,19 @@ type SQLReloadRequest struct {
 	Resume         bool            `json:"resume"`
 }
 
+type WhereFilter struct {
+	Column string `json:"column"`
+	Op     string `json:"op,omitempty"` // =, !=, <, <=, >, >=, in, like, is_null, is_not_null
+	Value  any    `json:"value,omitempty"`
+}
+
 type SQLTableReloadRequest struct {
 	Driver         string          `json:"driver"`
 	DSN            string          `json:"dsn"`
 	Table          string          `json:"table"`
 	SelectColumns  []string        `json:"select_columns"`
 	Where          string          `json:"where"`
+	WhereFilters   []WhereFilter   `json:"where_filters,omitempty"`
 	OrderColumn    string          `json:"order_column"`
 	IDColumn       string          `json:"id_column"`
 	SeqColumn      string          `json:"seq_column"`
@@ -605,6 +643,15 @@ type SQLColumnSpec struct {
 }
 
 func (s *MultiServer) reloadSQLRequest(ctx context.Context, id string, req SQLReloadRequest) (BulkStats, error) {
+	if err := validateSelectSQL(req.Query); err != nil {
+		return BulkStats{}, err
+	}
+	if err := checkDatasourceEgress(req.Driver, req.DSN, s.AllowPrivateDatasources); err != nil {
+		return BulkStats{}, err
+	}
+	if req.BatchSize < 0 || req.BatchSize > 1000000 {
+		return BulkStats{}, errors.New("batch_size out of range")
+	}
 	if req.PageSize < 0 {
 		return BulkStats{}, errors.New("page_size cannot be negative")
 	}
@@ -648,7 +695,10 @@ func (s *MultiServer) reloadSQLRequest(ctx context.Context, id string, req SQLRe
 	if _, _, err := s.Manager.EnsureIndex(id, cfg); err != nil {
 		return BulkStats{}, err
 	}
-	opt := bulkFromSQLReq(id, req.BatchSize, req.CheckpointPath, req.Resume)
+	opt, err := s.bulkFromSQLReqConfined(id, req.BatchSize, req.CheckpointPath, req.Resume)
+	if err != nil {
+		return BulkStats{}, err
+	}
 	return s.Manager.ReloadWithConfig(ctx, id, cfg, func(ix *Index) (Source, error) {
 		cols := BindSQLColumns(ix, inferred)
 		if req.PageSize > 0 {
@@ -662,6 +712,38 @@ func (s *MultiServer) reloadSQLRequest(ctx context.Context, id string, req SQLRe
 }
 
 func (s *MultiServer) reloadTableRequest(ctx context.Context, id string, req SQLTableReloadRequest) (BulkStats, error) {
+	if err := checkDatasourceEgress(req.Driver, req.DSN, s.AllowPrivateDatasources); err != nil {
+		return BulkStats{}, err
+	}
+	if _, err := quoteSQLIdentifier(req.Driver, req.Table); err != nil {
+		return BulkStats{}, err
+	}
+	for _, col := range []string{req.IDColumn, req.SeqColumn, req.OrderColumn} {
+		if col != "" {
+			if _, err := quoteSQLIdentifier(req.Driver, col); err != nil {
+				return BulkStats{}, err
+			}
+		}
+	}
+	for _, col := range req.SelectColumns {
+		if _, err := quoteSQLIdentifier(req.Driver, col); err != nil {
+			return BulkStats{}, err
+		}
+	}
+	if err := validateWhereClause(req.Where); err != nil {
+		return BulkStats{}, err
+	}
+	if len(req.WhereFilters) > 0 {
+		// Paged table scans cannot bind parameters; structured filters are
+		// supported via reload-sql / infer-columns. Reject rather than inline.
+		if _, _, err := buildWhereFilters(req.Driver, req.WhereFilters); err != nil {
+			return BulkStats{}, err
+		}
+		return BulkStats{}, errors.New("where_filters are not supported for reload-table; use reload-sql with a SELECT and args")
+	}
+	if req.PageSize < 0 || req.PageSize > 100000 || req.BatchSize < 0 || req.BatchSize > 1000000 {
+		return BulkStats{}, errors.New("page_size/batch_size out of range")
+	}
 	if req.OrderColumn == "" && req.IDColumn != "" {
 		req.OrderColumn = req.IDColumn
 	}
@@ -669,7 +751,7 @@ func (s *MultiServer) reloadTableRequest(ctx context.Context, id string, req SQL
 	db, inferred, err := connectAndSample(ctx, sqlSampleRequest{
 		Driver: req.Driver, DSN: req.DSN, Source: "sql_table", Table: req.Table,
 		Where: req.Where, IDColumn: req.IDColumn, SeqColumn: req.SeqColumn,
-		OrderColumn: req.OrderColumn, SampleSize: 200, DataDir: s.DataDir,
+		OrderColumn: req.OrderColumn, SampleSize: 200, DataDir: s.DataDir, AllowPrivate: s.AllowPrivateDatasources,
 	})
 	if err != nil {
 		return BulkStats{}, err
@@ -695,10 +777,24 @@ func (s *MultiServer) reloadTableRequest(ctx context.Context, id string, req SQL
 	for _, col := range inferred {
 		selectColumns = append(selectColumns, col.Column)
 	}
-	opt := bulkFromSQLReq(id, req.BatchSize, req.CheckpointPath, req.Resume)
+	opt, err := s.bulkFromSQLReqConfined(id, req.BatchSize, req.CheckpointPath, req.Resume)
+	if err != nil {
+		return BulkStats{}, err
+	}
 	return s.Manager.ReloadWithConfig(ctx, id, cfg, func(ix *Index) (Source, error) {
 		return PagedSQLSource{DB: db.DB(), Table: req.Table, Columns: selectColumns, Where: req.Where, OrderColumn: req.OrderColumn, PageSize: req.PageSize, IDColumn: req.IDColumn, SeqColumn: req.SeqColumn, ColumnBindings: BindSQLColumns(ix, inferred)}, nil
 	}, opt)
+}
+
+func (s *MultiServer) bulkFromSQLReqConfined(id string, batch int, checkpointPath string, resume bool) (BulkOptions, error) {
+	if checkpointPath != "" {
+		confined, err := confinePath(s.persistentStore().Root, checkpointPath)
+		if err != nil {
+			return BulkOptions{}, err
+		}
+		checkpointPath = confined
+	}
+	return bulkFromSQLReq(id, batch, checkpointPath, resume), nil
 }
 
 func bulkFromSQLReq(id string, batch int, checkpointPath string, resume bool) BulkOptions {
@@ -756,14 +852,26 @@ func parseValueKind(kind string) ValueKind {
 	switch strings.ToLower(strings.TrimSpace(kind)) {
 	case "text":
 		return ValueText
-	case "number", "numeric", "float", "int":
+	case "number", "numeric", "float", "double", "int", "integer", "long":
 		return ValueNumber
-	case "time", "unix_time", "time_unix":
+	case "time", "unix_time", "time_unix", "date", "datetime", "timestamp":
 		return ValueTimeUnix
 	case "vector":
 		return ValueVector
 	default:
 		return ValueKeyword
+	}
+}
+
+// validateValueKind rejects unknown kinds instead of silently defaulting.
+func validateValueKind(kind string) error {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "", "keyword", "string", "bool", "boolean", "text",
+		"number", "numeric", "float", "double", "int", "integer", "long",
+		"time", "unix_time", "time_unix", "date", "datetime", "timestamp", "vector":
+		return nil
+	default:
+		return fmt.Errorf("unknown field kind %q", kind)
 	}
 }
 
@@ -824,4 +932,195 @@ func ParseIntDefault(s string, def int) int {
 		return i
 	}
 	return def
+}
+
+// resolveIDLocked maps an alias to its index ID. Caller holds m.mu.
+func (m *MultiIndexManager) resolveIDLocked(id string) string {
+	id = cleanIndexID(id)
+	if target, ok := m.aliases[id]; ok {
+		return target
+	}
+	return id
+}
+
+// ResolveID maps an alias (or plain ID) to the concrete index ID.
+func (m *MultiIndexManager) ResolveID(id string) string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.resolveIDLocked(id)
+}
+
+// CreateIndex registers a new index, failing with ErrIndexExists instead of
+// silently replacing an existing one.
+func (m *MultiIndexManager) CreateIndex(def IndexDefinition) (*ManagedIndex, error) {
+	id := cleanIndexID(def.ID)
+	if !ValidIndexID(id) {
+		return nil, fmt.Errorf("%w: %q", ErrInvalidIndexID, def.ID)
+	}
+	m.mu.RLock()
+	_, exists := m.indexes[id]
+	_, aliasExists := m.aliases[id]
+	m.mu.RUnlock()
+	if exists || aliasExists {
+		return nil, fmt.Errorf("%w: %q", ErrIndexExists, id)
+	}
+	return m.Register(def)
+}
+
+// SetAlias creates or swaps an alias to point at an existing index.
+func (m *MultiIndexManager) SetAlias(alias, indexID string) error {
+	alias, indexID = cleanIndexID(alias), cleanIndexID(indexID)
+	if !ValidIndexID(alias) || !ValidIndexID(indexID) {
+		return fmt.Errorf("%w: alias %q", ErrInvalidIndexID, alias)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.aliases == nil {
+		m.aliases = make(map[string]string)
+	}
+	if _, isIndex := m.indexes[alias]; isIndex {
+		return fmt.Errorf("%w: alias %q collides with an index", ErrIndexExists, alias)
+	}
+	if _, ok := m.indexes[indexID]; !ok {
+		return fmt.Errorf("%w: %q", ErrIndexNotFound, indexID)
+	}
+	m.aliases[alias] = indexID
+	return nil
+}
+
+func (m *MultiIndexManager) ListAliases() map[string]string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make(map[string]string, len(m.aliases))
+	for k, v := range m.aliases {
+		out[k] = v
+	}
+	return out
+}
+
+func (m *MultiIndexManager) DeleteAlias(alias string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	alias = cleanIndexID(alias)
+	if _, ok := m.aliases[alias]; !ok {
+		return false
+	}
+	delete(m.aliases, alias)
+	return true
+}
+
+// CloseIndex marks an index closed (searches 404) without dropping data;
+// OpenIndex reverses it.
+func (m *MultiIndexManager) CloseIndex(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id = m.resolveIDLocked(id)
+	if _, ok := m.indexes[id]; !ok {
+		return false
+	}
+	if m.closed == nil {
+		m.closed = make(map[string]bool)
+	}
+	m.closed[id] = true
+	return true
+}
+
+func (m *MultiIndexManager) OpenIndex(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id = m.resolveIDLocked(id)
+	if _, ok := m.indexes[id]; !ok {
+		return false
+	}
+	delete(m.closed, id)
+	return true
+}
+
+func (m *MultiIndexManager) IsClosed(id string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.closed[m.resolveIDLocked(id)]
+}
+
+// CloneIndex copies documents from src into a new index dst with the same
+// schema (reindex/clone). Documents are copied via search pagination.
+func (m *MultiIndexManager) CloneIndex(srcID, dstID string) error {
+	src, ok := m.Get(srcID)
+	if !ok {
+		return fmt.Errorf("%w: %q", ErrIndexNotFound, srcID)
+	}
+	mi, ok := m.Managed(srcID)
+	if !ok {
+		return fmt.Errorf("%w: %q", ErrIndexNotFound, srcID)
+	}
+	dst, err := m.CreateIndex(IndexDefinition{ID: dstID, Config: mi.Config})
+	if err != nil {
+		return err
+	}
+	after := DocID(0)
+	for {
+		res, hits := src.SearchInto(SearchRequest{Query: MatchAll{}, Limit: 1000, AfterDocID: after, WithDocs: true}, nil)
+		_ = res
+		if len(hits) == 0 {
+			break
+		}
+		for _, h := range hits {
+			if h.Doc == nil {
+				continue
+			}
+			if err := dst.Index.Upsert(h.ID, h.Doc); err != nil {
+				return err
+			}
+			after = h.DocID
+		}
+		if len(hits) < 1000 {
+			break
+		}
+	}
+	return nil
+}
+
+// Close cancels background tasks and closes every managed index (flush/WAL
+// close happens inside Index.Close). Safe to call once at shutdown.
+func (m *MultiIndexManager) Close() error {
+	if tm := m.Tasks(); tm != nil {
+		for _, task := range tm.List() {
+			tm.Cancel(task.ID)
+		}
+	}
+	m.mu.Lock()
+	indexes := m.indexes
+	m.indexes = make(map[string]*ManagedIndex)
+	m.mu.Unlock()
+	var firstErr error
+	for _, mi := range indexes {
+		if mi != nil && mi.Index != nil {
+			if err := mi.Index.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
+}
+
+// recordAudit appends an admin/API audit entry (bounded in-memory ring,
+// mirrored to the log with secrets redacted).
+func (s *MultiServer) recordAudit(action, actor, target, result string) {
+	entry := map[string]any{
+		"ts": time.Now().UTC().Format(time.RFC3339Nano), "action": action,
+		"actor": strings.Clone(actor), "target": strings.Clone(target), "result": result,
+	}
+	s.auditMu.Lock()
+	s.auditLog = append(s.auditLog, entry)
+	if len(s.auditLog) > 1000 {
+		s.auditLog = append([]map[string]any(nil), s.auditLog[len(s.auditLog)-1000:]...)
+	}
+	s.auditMu.Unlock()
+	LogKV("audit", "action", action, "actor", actor, "target", target, "result", result)
+}
+
+func (s *MultiServer) auditEntries() []map[string]any {
+	s.auditMu.Lock()
+	defer s.auditMu.Unlock()
+	return append([]map[string]any(nil), s.auditLog...)
 }

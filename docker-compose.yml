@@ -1,0 +1,30 @@
+# LookupX server. Copy .env.example to .env first and set
+# LOOKUPX_SESSION_SECRET (>= 32 chars) and LOOKUPX_API_KEY.
+services:
+  lookupx:
+    build: .
+    image: lookupx:local
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # Inside the container bind all interfaces; the host port below is
+      # loopback-only. Put a TLS reverse proxy in front for remote access.
+      ADDR: 0.0.0.0:8089
+      LOOKUPX_DATA_DIR: /app/data/indexes
+    ports:
+      - "127.0.0.1:8089:8089"
+    volumes:
+      - lookupx-data:/app/data
+      # Uncomment to edit the BCL config from the host:
+      # - ./config:/app/config
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  lookupx-data:

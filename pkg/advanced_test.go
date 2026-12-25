@@ -1,4 +1,4 @@
-package pkg
+package lookupx
 
 import (
 	"testing"

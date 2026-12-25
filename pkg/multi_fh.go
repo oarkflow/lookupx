@@ -1,7 +1,8 @@
-package pkg
+package lookupx
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +20,9 @@ import (
 // registerMultiServerRoutes binds each API operation directly to an fh route.
 func registerMultiServerRoutes(app *fh.App, s *MultiServer) {
 	app.Use(s.requireManagerFH)
+	app.Get("/healthz", func(c fh.Ctx) error { return c.JSON(map[string]any{"ok": true}) })
+	app.Get("/readyz", s.readyzFH)
+	app.Get("/openapi.json", s.openAPIFH)
 	app.Get("/health", s.healthFH)
 	app.Get("/metrics", s.metricsFH)
 	api := app.Group("/v1")
@@ -33,8 +37,34 @@ func registerMultiServerRoutes(app *fh.App, s *MultiServer) {
 	api.Get("/tasks/:task", s.getTaskFH)
 	api.Post("/tasks/:task/cancel", s.cancelTaskFH)
 	api.Get("/plan", s.planFH)
+	api.Get("/openapi.json", s.openAPIFH)
+	api.Post("/msearch", s.msearchFH)
+	api.Get("/aliases", s.listAliasesFH)
+	api.Put("/aliases/:alias", s.putAliasFH)
+	api.Delete("/aliases/:alias", s.deleteAliasFH)
+	api.Get("/audit", s.auditLogFH)
 
 	indexes := api.Group("/indexes")
+	indexes.Get("/:id", s.getIndexFH)
+	indexes.Delete("/:id", s.deleteIndexByIDFH)
+	indexes.Post("/:id/close", s.closeIndexFH)
+	indexes.Post("/:id/open", s.openIndexFH)
+	indexes.Post("/:id/reindex", s.reindexFH)
+	indexes.Post("/:id/clone", s.reindexFH)
+	indexes.Post("/:id/analyze", s.analyzeIndexFH)
+	indexes.Post("/:id/suggest", s.suggestIndexFH)
+	indexes.Put("/:id/percolator/queries/:qid", s.percolatorRegisterFH)
+	indexes.Delete("/:id/percolator/queries/:qid", s.percolatorDeleteFH)
+	indexes.Get("/:id/percolator/queries", s.percolatorListFH)
+	indexes.Post("/:id/percolator/match", s.percolatorMatchFH)
+	indexes.Get("/:id/replication/entries", s.replicationEntriesFH)
+	indexes.Post("/:id/replication/ack", s.replicationAckFH)
+	indexes.Get("/:id/replication/status", s.replicationStatusFH)
+	indexes.Post("/:id/bulk", s.bulkIndexFH)
+	indexes.Post("/:id/delete-by-query", s.deleteByQueryFH)
+	indexes.Get("/:id/export", s.exportIndexFH)
+	indexes.Get("/:id/docs/:docid", s.getDocumentFH)
+	indexes.Patch("/:id/docs/:docid", s.patchDocumentFH)
 	indexes.Get("/:id/stats", s.indexStatsFH)
 	indexes.Get("/:id/plan", s.indexPlanFH)
 	indexes.Get("/:id/schema", s.indexSchemaFH)
@@ -47,7 +77,7 @@ func registerMultiServerRoutes(app *fh.App, s *MultiServer) {
 	indexes.Post("/:id/reload-sql", s.indexReloadSQLFH)
 	indexes.Post("/:id/reload-table", s.indexReloadTableFH)
 	indexes.Post("/:id/snapshot", s.indexSnapshotFH)
-	indexes.Put("/:id/docs/*docid", s.indexUpsertDocumentFH)
+	indexes.Put("/:id/docs/:docid", s.indexUpsertDocumentFH)
 	indexes.Delete("/:id/docs/:docid", s.indexDeleteDocumentFH)
 	indexes.Post("/:id/freeze", s.indexFreezeFH)
 	indexes.Post("/:id/persist", s.indexPersistFH)
@@ -78,12 +108,12 @@ func (s *MultiServer) indexRebuildFH(c fh.Ctx) error {
 	if managed.Reloading {
 		return fhError(c, 409, fmt.Sprintf("index %q is already rebuilding", id))
 	}
-	go func() {
-		if _, err := RebuildPartitionedIndex(context.Background(), s.Manager, s.DataDir, id); err != nil {
-			LogKV("index_rebuild_failed", "index", id, "error", err)
-		}
-	}()
-	return c.JSON(map[string]any{"ok": true, "index": id, "state": "rebuilding"})
+	taskID := s.startTrackedTask(id, func(ctx context.Context) error {
+		_, err := RebuildPartitionedIndex(ctx, s.Manager, s.DataDir, id)
+		return err
+	})
+	s.recordAudit("index.rebuild", actorOf(c), id, "accepted")
+	return c.Status(202).JSON(map[string]any{"ok": true, "index": id, "state": "rebuilding", "task_id": taskID})
 }
 
 // requireMemoryStorageFH rejects operations that act on a managed index's
@@ -130,6 +160,7 @@ func (s *MultiServer) metricsFH(c fh.Ctx) error {
 	}
 	c.Type("text/plain; version=0.0.4")
 	var b strings.Builder
+	b.WriteString("# HELP lookupx_heap_bytes Heap bytes.\n# TYPE lookupx_heap_bytes gauge\n# HELP lookupx_goroutines Goroutines.\n# TYPE lookupx_goroutines gauge\n# HELP lookupx_partition_cache_bytes Partition cache bytes.\n# TYPE lookupx_partition_cache_bytes gauge\n# HELP lookupx_partition_cache_hits_total Cache hits.\n# TYPE lookupx_partition_cache_hits_total counter\n# HELP lookupx_partition_cache_misses_total Cache misses.\n# TYPE lookupx_partition_cache_misses_total counter\n# HELP lookupx_index_live_docs Live docs per index.\n# TYPE lookupx_index_live_docs gauge\n# HELP lookupx_index_terms Terms per index.\n# TYPE lookupx_index_terms gauge\n# HELP lookupx_index_last_indexed Last indexed rows.\n# TYPE lookupx_index_last_indexed gauge\n# HELP lookupx_auth_failures_total Auth failures.\n# TYPE lookupx_auth_failures_total counter\n# HELP lookupx_tasks_total Background tasks by status.\n# TYPE lookupx_tasks_total gauge\n# HELP lookupx_disk_bytes Data directory bytes (sampled).\n# TYPE lookupx_disk_bytes gauge\n")
 	usage := readResourceUsage()
 	fmt.Fprintf(&b, "lookupx_heap_bytes %d\nlookupx_heap_in_use_bytes %d\nlookupx_runtime_system_bytes %d\nlookupx_goroutines %d\n", usage.HeapBytes, usage.HeapInUseBytes, usage.SystemBytes, usage.Goroutines)
 	cache := &servingPartitions
@@ -141,14 +172,22 @@ func (s *MultiServer) metricsFH(c fh.Ctx) error {
 		if ix, ok := s.Manager.Get(info.ID); ok {
 			ix.writeMetrics(&b, info)
 		}
-		fmt.Fprintf(&b, "lookupx_index_live_docs{index=%q} %d\n", info.ID, info.Stats.LiveDocs)
-		fmt.Fprintf(&b, "lookupx_index_terms{index=%q} %d\n", info.ID, info.Stats.Terms)
-		fmt.Fprintf(&b, "lookupx_index_last_reload_ns{index=%q} %d\n", info.ID, info.Latency.LastReloadNS)
-		fmt.Fprintf(&b, "lookupx_index_last_indexed{index=%q} %d\n", info.ID, info.Latency.LastIndexed)
+		fmt.Fprintf(&b, "lookupx_index_live_docs{index=\"%s\"} %d\n", escapeMetricLabel(info.ID), info.Stats.LiveDocs)
+		fmt.Fprintf(&b, "lookupx_index_terms{index=\"%s\"} %d\n", escapeMetricLabel(info.ID), info.Stats.Terms)
+		fmt.Fprintf(&b, "lookupx_index_last_reload_ns{index=\"%s\"} %d\n", escapeMetricLabel(info.ID), info.Latency.LastReloadNS)
+		fmt.Fprintf(&b, "lookupx_index_last_indexed{index=\"%s\"} %d\n", escapeMetricLabel(info.ID), info.Latency.LastIndexed)
 	}
 	// Request-rate/error/duration metrics come from fh's own RED middleware
 	// (wired in NewFHApp), which already tracks per-route histograms; this
 	// handler only adds lookupx-specific index/cache gauges above.
+	taskCounts := map[string]int{}
+	for _, task := range s.Manager.Tasks().List() {
+		taskCounts[string(task.Status)]++
+	}
+	for status, n := range taskCounts {
+		fmt.Fprintf(&b, "lookupx_tasks_total{status=\"%s\"} %d\n", escapeMetricLabel(status), n)
+	}
+	fmt.Fprintf(&b, "lookupx_disk_bytes %d\n", dirSizeBytes(s.persistentStore().Root))
 	if s.metrics != nil {
 		b.WriteString(s.metrics.Prometheus())
 	}
@@ -212,8 +251,11 @@ func (s *MultiServer) partitionCatalogStats(id string, cfg Config) (Stats, bool,
 
 func (s *MultiServer) createIndexFH(c fh.Ctx) error {
 	var req CreateIndexRequest
-	if err := c.BodyParser(&req); err != nil {
+	if err := decodeJSONStrict(c, &req, false); err != nil {
 		return fhError(c, 400, err.Error())
+	}
+	if !ValidIndexID(cleanIndexID(req.ID)) {
+		return fhError(c, 400, "invalid index id")
 	}
 	cfg := req.Config
 	if cfg.Schema.Fields == nil {
@@ -224,48 +266,73 @@ func (s *MultiServer) createIndexFH(c fh.Ctx) error {
 			return fhError(c, 400, "schema required (use schema: record or provide config.schema.fields)")
 		}
 	}
-	if _, err := s.Manager.Register(IndexDefinition{ID: req.ID, Config: cfg, BulkOptions: req.BulkOptions}); err != nil {
+	def := IndexDefinition{ID: req.ID, Config: cfg, BulkOptions: req.BulkOptions}
+	var err error
+	if req.Replace {
+		_, err = s.Manager.Register(def)
+	} else {
+		_, err = s.Manager.CreateIndex(def)
+	}
+	if err != nil {
+		if errors.Is(err, ErrIndexExists) {
+			return fhError(c, 409, "index already exists")
+		}
 		return fhError(c, 400, err.Error())
 	}
-	return c.JSON(map[string]any{"ok": true, "id": cleanIndexID(req.ID)})
+	s.recordAudit("index.create", actorOf(c), cleanIndexID(req.ID), "ok")
+	return c.Status(201).JSON(map[string]any{"ok": true, "id": cleanIndexID(req.ID)})
 }
 
 func (s *MultiServer) deleteIndexFH(c fh.Ctx) error {
 	var req struct {
 		ID string `json:"id"`
 	}
-	if err := c.BodyParser(&req); err != nil {
+	if err := decodeJSONStrict(c, &req, true); err != nil {
 		return fhError(c, 400, err.Error())
 	}
-	s.Manager.Remove(cleanIndexID(req.ID))
+	if req.ID == "" {
+		req.ID = c.Query("id")
+	}
+	if !s.Manager.Remove(cleanIndexID(req.ID)) {
+		return fhError(c, 404, "index not found")
+	}
+	s.recordAudit("index.delete", actorOf(c), cleanIndexID(req.ID), "ok")
 	return c.JSON(map[string]any{"ok": true})
 }
 
 func (s *MultiServer) autoIndexFH(c fh.Ctx) error {
 	var req AutoIndexRequest
-	if err := c.BodyParser(&req); err != nil {
+	if err := decodeJSONStrict(c, &req, false); err != nil {
 		return fhError(c, 400, err.Error())
+	}
+	if err := checkDatasourceEgress(req.Driver, req.DSN, s.AllowPrivateDatasources); err != nil {
+		return fhError(c, 403, err.Error())
 	}
 	resp, err := s.autoCreateIndexFH(c.Context(), req)
 	if err != nil {
-		return fhError(c, 400, err.Error())
+		return fhError(c, upstreamStatus(err), err.Error())
 	}
-	return c.JSON(resp)
+	s.recordAudit("index.auto_create", actorOf(c), resp.ID, "ok")
+	return c.Status(201).JSON(resp)
 }
 
 func (s *MultiServer) inferColumnsRouteFH(c fh.Ctx) error {
 	var req sqlSampleRequest
-	if err := c.BodyParser(&req); err != nil {
+	if err := decodeJSONStrict(c, &req, false); err != nil {
 		return fhError(c, 400, err.Error())
+	}
+	if err := checkDatasourceEgress(req.Driver, req.DSN, s.AllowPrivateDatasources); err != nil {
+		return fhError(c, 403, err.Error())
 	}
 	resp, err := s.inferColumnsFH(c.Context(), req)
 	if err != nil {
-		return fhError(c, 400, err.Error())
+		return fhError(c, upstreamStatus(err), err.Error())
 	}
 	return c.JSON(resp)
 }
 
 func (s *MultiServer) listTasksFH(c fh.Ctx) error {
+	pruneTasks(s.Manager.Tasks(), 200)
 	return c.JSON(map[string]any{"tasks": s.Manager.Tasks().List()})
 }
 func (s *MultiServer) getTaskFH(c fh.Ctx) error {
@@ -276,16 +343,19 @@ func (s *MultiServer) getTaskFH(c fh.Ctx) error {
 	return c.JSON(task)
 }
 func (s *MultiServer) cancelTaskFH(c fh.Ctx) error {
+	if _, ok := s.Manager.Tasks().Get(c.Param("task")); !ok {
+		return fhError(c, 404, "task not found")
+	}
 	return c.JSON(map[string]any{"ok": s.Manager.Tasks().Cancel(c.Param("task"))})
 }
 func (s *MultiServer) planFH(c fh.Ctx) error {
 	rows := int64(c.QueryInt("rows"))
 	if rows <= 0 {
-		rows = 1_000_000_000
+		rows = 1_000_000
 	}
 	id := c.Query("index")
 	if id == "" {
-		id = "dataset_a"
+		id = "index"
 	}
 	return c.JSON(PlanBillionRowDeployment(id, rows, DefaultBillionRowBudget()))
 }
@@ -321,7 +391,11 @@ func (s *MultiServer) indexSchemaFH(c fh.Ctx) error {
 }
 func (s *MultiServer) indexPlanFH(c fh.Ctx) error {
 	return s.withIndexFH(c, func(c fh.Ctx, _ *Index, id string) error {
-		return c.JSON(PlanBillionRowDeployment(id, 1_000_000_000, DefaultBillionRowBudget()))
+		rows := int64(c.QueryInt("rows"))
+		if rows <= 0 {
+			rows = 1_000_000
+		}
+		return c.JSON(PlanBillionRowDeployment(id, rows, DefaultBillionRowBudget()))
 	})
 }
 func (s *MultiServer) indexSearchFH(c fh.Ctx) error { return s.withIndexFH(c, s.searchIndexFH) }
@@ -344,7 +418,11 @@ func (s *MultiServer) indexReloadAsyncFH(c fh.Ctx) error {
 		return err
 	}
 	return s.withIndexFH(c, func(c fh.Ctx, _ *Index, id string) error {
-		return c.JSON(map[string]any{"task_id": s.Manager.Tasks().StartReload(c.Context(), s.Manager, id)})
+		// Detach from the request context so returning the response does not
+		// cancel the reload; the task manager owns cancellation.
+		taskID := s.Manager.Tasks().StartReload(context.Background(), s.Manager, id)
+		pruneTasks(s.Manager.Tasks(), 200)
+		return c.Status(202).JSON(map[string]any{"task_id": taskID, "state": "queued"})
 	})
 }
 func (s *MultiServer) reloadFileRouteFH(c fh.Ctx) error {
@@ -359,13 +437,17 @@ func (s *MultiServer) indexReloadSQLFH(c fh.Ctx) error {
 		return err
 	}
 	var req SQLReloadRequest
-	if err := c.BodyParser(&req); err != nil {
+	if err := decodeJSONStrict(c, &req, false); err != nil {
 		return fhError(c, 400, err.Error())
+	}
+	if err := checkDatasourceEgress(req.Driver, req.DSN, s.AllowPrivateDatasources); err != nil {
+		return fhError(c, 403, err.Error())
 	}
 	stats, err := s.reloadSQLRequest(c.Context(), id, req)
 	if err != nil {
-		return fhError(c, 400, err.Error())
+		return fhError(c, upstreamStatus(err), err.Error())
 	}
+	s.recordAudit("index.reload_sql", actorOf(c), id, "ok")
 	return s.writeReloadResultFH(c, c.Context(), id, stats)
 }
 func (s *MultiServer) indexReloadTableFH(c fh.Ctx) error {
@@ -374,13 +456,17 @@ func (s *MultiServer) indexReloadTableFH(c fh.Ctx) error {
 		return err
 	}
 	var req SQLTableReloadRequest
-	if err := c.BodyParser(&req); err != nil {
+	if err := decodeJSONStrict(c, &req, false); err != nil {
 		return fhError(c, 400, err.Error())
+	}
+	if err := checkDatasourceEgress(req.Driver, req.DSN, s.AllowPrivateDatasources); err != nil {
+		return fhError(c, 403, err.Error())
 	}
 	stats, err := s.reloadTableRequest(c.Context(), id, req)
 	if err != nil {
-		return fhError(c, 400, err.Error())
+		return fhError(c, upstreamStatus(err), err.Error())
 	}
+	s.recordAudit("index.reload_table", actorOf(c), id, "ok")
 	return s.writeReloadResultFH(c, c.Context(), id, stats)
 }
 func (s *MultiServer) indexSnapshotFH(c fh.Ctx) error {
@@ -391,14 +477,21 @@ func (s *MultiServer) indexSnapshotFH(c fh.Ctx) error {
 		var body struct {
 			Path string `json:"path"`
 		}
-		_ = c.BodyParser(&body)
-		if body.Path == "" {
-			body.Path = filepath.Join("data", id+".snapshot.json")
+		if err := decodeJSONStrict(c, &body, true); err != nil {
+			return fhError(c, 400, err.Error())
 		}
-		if err := ix.SaveSnapshot(body.Path); err != nil {
+		if body.Path == "" {
+			body.Path = id + ".snapshot.json"
+		}
+		confined, err := confinePath(s.persistentStore().Root, body.Path)
+		if err != nil {
+			return fhError(c, 403, "snapshot path is outside the data directory")
+		}
+		if err := ix.SaveSnapshot(confined); err != nil {
 			return fhError(c, 500, err.Error())
 		}
-		return c.JSON(map[string]any{"ok": true, "path": body.Path})
+		s.recordAudit("index.snapshot", actorOf(c), id, "ok")
+		return c.JSON(map[string]any{"ok": true, "path": filepath.Base(confined)})
 	})
 }
 func (s *MultiServer) indexUpsertDocumentFH(c fh.Ctx) error {
@@ -408,13 +501,24 @@ func (s *MultiServer) indexUpsertDocumentFH(c fh.Ctx) error {
 	return s.withIndexFH(c, func(c fh.Ctx, ix *Index, _ string) error {
 		id := strings.Clone(c.Param("docid"))
 		var doc Document
-		if err := c.BodyParser(&doc); err != nil {
+		if err := decodeJSONStrict(c, &doc, false); err != nil {
 			return fhError(c, 400, err.Error())
+		}
+		if key := c.Get("Idempotency-Key"); key != "" {
+			if entry, ok := s.idempotency.get("upsert:" + c.Param("id") + ":" + id + ":" + key); ok {
+				c.Type("application/json")
+				return c.Status(entry.status).Send(entry.body)
+			}
 		}
 		if err := ix.Upsert(id, doc); err != nil {
 			return fhError(c, 400, err.Error())
 		}
-		return c.JSON(map[string]any{"ok": true, "id": id})
+		body, _ := json.Marshal(map[string]any{"ok": true, "id": id})
+		if key := c.Get("Idempotency-Key"); key != "" {
+			s.idempotency.put("upsert:"+c.Param("id")+":"+id+":"+key, 200, body)
+		}
+		c.Type("application/json")
+		return c.Send(body)
 	})
 }
 func (s *MultiServer) indexDeleteDocumentFH(c fh.Ctx) error {
@@ -422,6 +526,9 @@ func (s *MultiServer) indexDeleteDocumentFH(c fh.Ctx) error {
 		return err
 	}
 	return s.withIndexFH(c, func(c fh.Ctx, ix *Index, _ string) error {
+		if _, ok := ix.Get(strings.Clone(c.Param("docid"))); !ok {
+			return fhError(c, 404, "document not found")
+		}
 		if err := ix.Delete(strings.Clone(c.Param("docid"))); err != nil {
 			return fhError(c, 500, err.Error())
 		}
@@ -517,7 +624,7 @@ func (s *MultiServer) indexCompactFH(c fh.Ctx) error {
 	return s.withIndexFH(c, func(c fh.Ctx, ix *Index, id string) error {
 		var policy GenerationPolicy
 		if len(c.Body()) > 0 {
-			if err := c.BodyParser(&policy); err != nil {
+			if err := decodeJSONStrict(c, &policy, false); err != nil {
 				return fhError(c, 400, err.Error())
 			}
 		}
@@ -535,7 +642,7 @@ func (s *MultiServer) indexCompactFH(c fh.Ctx) error {
 func (s *MultiServer) searchIndexFH(c fh.Ctx, ix *Index, id string) error {
 	defer ix.queryMetrics.observe(c, time.Now())
 	var q WireQuery
-	if err := c.BodyParser(&q); err != nil {
+	if err := decodeJSONStrict(c, &q, false); err != nil {
 		return fhError(c, 400, err.Error())
 	}
 	limit := (&Server{Index: ix}).sanitizeLimit(q.Limit)
@@ -557,7 +664,26 @@ func (s *MultiServer) searchIndexFH(c fh.Ctx, ix *Index, id string) error {
 		withDocs = parsed
 	}
 	started := time.Now()
-	searchReq := SearchRequest{Projection: q.Projection, Profile: q.Profile, Cursor: q.Cursor, Query: q.ToQuery(), Limit: limit, Offset: q.Offset, AfterDocID: q.AfterDocID, SkipTotal: q.SkipTotal || !verbose, WithDocs: withDocs, Sort: q.Sort, Facets: q.Facets}
+	searchReq := q.toSearchRequest(limit, withDocs, verbose)
+	// post_filter filters hits only; aggregations/facets are computed over
+	// the unfiltered query and merged back below.
+	var aggRes *Result
+	if q.PostFilter != nil && q.wantsAggregates() {
+		aggReq := searchReq
+		aggReq.Limit = 1
+		aggReq.Offset = 0
+		if r, partitioned, err := s.searchPartitionCatalog(c.Context(), ix, id, aggReq); err != nil {
+			return partitionSearchError(c, err)
+		} else if partitioned {
+			aggRes = &r
+		} else {
+			r2, _ := ix.SearchInto(aggReq, nil)
+			aggRes = &r2
+		}
+		searchReq = q.postFilterRequest(searchReq)
+	} else if q.PostFilter != nil {
+		searchReq = q.postFilterRequest(searchReq)
+	}
 	res, partitioned, err := s.searchPartitionCatalog(c.Context(), ix, id, searchReq)
 	if err != nil {
 		return partitionSearchError(c, err)
@@ -567,19 +693,30 @@ func (s *MultiServer) searchIndexFH(c fh.Ctx, ix *Index, id string) error {
 		hits = res.Hits
 	} else {
 		if q.Cursor != "" {
-			return fhError(c, 400, "cursor requires partition storage")
+			after, ok := decodeMemoryCursor(q.Cursor)
+			if !ok {
+				return fhError(c, 400, "invalid cursor")
+			}
+			searchReq.AfterDocID = after
 		}
 		res, hits = ix.SearchInto(searchReq, nil)
+		if len(hits) == limit && len(hits) > 0 {
+			res.NextCursor = encodeMemoryCursor(hits[len(hits)-1].DocID)
+		}
+	}
+	if aggRes != nil {
+		res.Facets = aggRes.Facets
+		res.Aggregations = aggRes.Aggregations
 	}
 	latency := time.Since(started)
-	LogKV("query_search", "index", id, "query", wireQueryShape(q), "limit", limit, "offset", q.Offset, "hits", len(hits), "total", res.Total, "latency", latency)
+	LogKV("query_search", "request_id", requestIDOf(c), "index", id, "query", wireQueryShape(q), "limit", limit, "offset", q.Offset, "hits", len(hits), "total", res.Total, "latency", latency)
 	response := resultResponse(res, latency, verbose)
 	return c.JSON(response)
 }
 func (s *MultiServer) countIndexFH(c fh.Ctx, ix *Index, id string) error {
 	defer ix.queryMetrics.observe(c, time.Now())
 	var q WireQuery
-	if err := c.BodyParser(&q); err != nil {
+	if err := decodeJSONStrict(c, &q, false); err != nil {
 		return fhError(c, 400, err.Error())
 	}
 	started := time.Now()
@@ -657,9 +794,16 @@ func (s *MultiServer) lookupFH(c fh.Ctx, ix *Index, id string) error {
 		hits = result.Hits
 	} else {
 		if opts.Cursor != "" {
-			return fhError(c, 400, "cursor requires partition storage")
+			after, ok := decodeMemoryCursor(opts.Cursor)
+			if !ok {
+				return fhError(c, 400, "invalid cursor")
+			}
+			searchReq.AfterDocID = after
 		}
 		result, hits = ix.SearchInto(searchReq, nil)
+		if len(hits) == limit && len(hits) > 0 {
+			result.NextCursor = encodeMemoryCursor(hits[len(hits)-1].DocID)
+		}
 	}
 	latency := time.Since(started)
 	fields := make([]string, 0, len(values))
@@ -782,7 +926,9 @@ func (s *MultiServer) reloadFileFH(c fh.Ctx, id string) error {
 		if uploadPath != "" {
 			return fmt.Errorf("only one file is allowed")
 		}
-		file, err := os.CreateTemp("", "lookupx-upload-*")
+		tmpDir := filepath.Join(s.persistentStore().Root, "tmp")
+		_ = os.MkdirAll(tmpDir, 0o700)
+		file, err := os.CreateTemp(tmpDir, "lookupx-upload-*")
 		if err != nil {
 			return err
 		}
@@ -820,6 +966,7 @@ func (s *MultiServer) reloadFileFH(c fh.Ctx, id string) error {
 	if err != nil {
 		return fhError(c, 400, err.Error())
 	}
+	s.recordAudit("index.reload_file", actorOf(c), id, "ok")
 	return s.writeReloadResultFH(c, c.Context(), id, stats)
 }
 
@@ -838,6 +985,7 @@ func (s *MultiServer) writeReloadResultFH(c fh.Ctx, ctx context.Context, id stri
 
 func (s *MultiServer) inferColumnsFH(ctx context.Context, req sqlSampleRequest) (InferColumnsResponse, error) {
 	req.DataDir = s.DataDir
+	req.AllowPrivate = s.AllowPrivateDatasources
 	db, cols, err := connectAndSample(ctx, req)
 	if err != nil {
 		return InferColumnsResponse{}, err
@@ -852,6 +1000,7 @@ func (s *MultiServer) autoCreateIndexFH(ctx context.Context, req AutoIndexReques
 		return AutoIndexResponse{}, fmt.Errorf("id required")
 	}
 	req.sqlSampleRequest.DataDir = s.DataDir
+	req.sqlSampleRequest.AllowPrivate = s.AllowPrivateDatasources
 	db, cols, err := connectAndSample(ctx, req.sqlSampleRequest)
 	if err != nil {
 		return AutoIndexResponse{}, err
@@ -866,4 +1015,471 @@ func (s *MultiServer) autoCreateIndexFH(ctx context.Context, req AutoIndexReques
 		return AutoIndexResponse{}, err
 	}
 	return AutoIndexResponse{ID: id, Fields: schemaFieldsWire(ix.SchemaFields()), Columns: autoColumnsWire(cols)}, nil
+}
+
+func actorOf(c fh.Ctx) string {
+	if v, ok := c.Locals("api_user").(string); ok && v != "" {
+		return v
+	}
+	return "admin"
+}
+
+func upstreamStatus(err error) int {
+	if errors.Is(err, ErrEgressDenied) || errors.Is(err, ErrPathOutsideData) {
+		return 403
+	}
+	if errors.Is(err, ErrIndexExists) {
+		return 409
+	}
+	if errors.Is(err, ErrIndexNotFound) {
+		return 404
+	}
+	msg := strings.ToLower(err.Error())
+	for _, hint := range []string{"connect", "dial", "connection refused", "timeout", "no such host", "driver", "dsn", "sql", "query", "table", "column"} {
+		if strings.Contains(msg, hint) {
+			// Validation-shaped SQL errors stay 400; connection failures 502.
+			if strings.Contains(msg, "connect") || strings.Contains(msg, "dial") || strings.Contains(msg, "connection refused") || strings.Contains(msg, "no such host") {
+				return 502
+			}
+			return 400
+		}
+	}
+	return 400
+}
+
+func dirSizeBytes(root string) int64 {
+	var total int64
+	_ = filepath.Walk(root, func(_ string, info os.FileInfo, err error) error {
+		if err == nil && info.Mode().IsRegular() {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
+}
+
+// pruneTasks caps retained finished tasks (retention policy).
+func pruneTasks(tm *TaskManager, keep int) {
+	if tm == nil {
+		return
+	}
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	if len(tm.tasks) <= keep {
+		return
+	}
+	type entry struct {
+		id string
+		at time.Time
+	}
+	var finished []entry
+	for id, task := range tm.tasks {
+		if task.Status == TaskSucceeded || task.Status == TaskFailed || task.Status == TaskCancelled {
+			finished = append(finished, entry{id, task.FinishedAt})
+		}
+	}
+	sort.Slice(finished, func(i, j int) bool { return finished[i].at.Before(finished[j].at) })
+	for len(tm.tasks) > keep && len(finished) > 0 {
+		delete(tm.tasks, finished[0].id)
+		delete(tm.cancels, finished[0].id)
+		finished = finished[1:]
+	}
+}
+
+// startTrackedTask runs fn as a cancellable, observable background task.
+func (s *MultiServer) startTrackedTask(indexID string, fn func(context.Context) error) string {
+	tm := s.Manager.Tasks()
+	ctx, cancel := context.WithCancel(context.Background())
+	tm.mu.Lock()
+	tm.seq++
+	id := fmt.Sprintf("task-%d", tm.seq)
+	tm.tasks[id] = &TaskInfo{ID: id, IndexID: indexID, Status: TaskQueued}
+	tm.cancels[id] = cancel
+	tm.mu.Unlock()
+	go func() {
+		tm.update(id, func(t *TaskInfo) { t.Status = TaskRunning; t.StartedAt = time.Now() })
+		err := fn(ctx)
+		tm.mu.Lock()
+		defer tm.mu.Unlock()
+		delete(tm.cancels, id)
+		task := tm.tasks[id]
+		if task == nil {
+			return
+		}
+		task.FinishedAt = time.Now()
+		switch {
+		case err == nil:
+			task.Status = TaskSucceeded
+		case ctx.Err() != nil:
+			task.Status = TaskCancelled
+			task.Error = "cancelled"
+		default:
+			task.Status = TaskFailed
+			task.Error = redactSecrets(err.Error())
+		}
+	}()
+	pruneTasks(tm, 200)
+	return id
+}
+
+func (s *MultiServer) readyzFH(c fh.Ctx) error {
+	if s.Manager == nil {
+		return fhError(c, 503, "manager required")
+	}
+	if s.Ready != nil && !s.Ready() {
+		return fhError(c, 503, "indexes are still loading")
+	}
+	for _, info := range s.Manager.List() {
+		if info.Reloading && info.Generation <= 1 && info.Stats.LiveDocs == 0 {
+			// First build still loading with nothing to serve.
+			return fhError(c, 503, "indexes are still loading")
+		}
+	}
+	return c.JSON(map[string]any{"ok": true, "ready": true, "indexes": len(s.Manager.List())})
+}
+
+func (s *MultiServer) getIndexFH(c fh.Ctx) error {
+	id := strings.Clone(c.Param("id"))
+	mi, ok := s.Manager.Managed(id)
+	if !ok {
+		return fhError(c, 404, "index not found")
+	}
+	stats := mi.Index.Stats()
+	termsKnown := true
+	if s.diskStorageEnabled() {
+		if catalogStats, known, ok := s.partitionCatalogStats(mi.ID, mi.Config); ok {
+			stats, termsKnown = catalogStats, known
+		}
+	}
+	return c.JSON(map[string]any{
+		"id": mi.ID, "generation": mi.Generation, "reloading": mi.Reloading,
+		"closed": s.Manager.IsClosed(mi.ID), "stats": stats, "terms_known": termsKnown,
+		"latency": mi.Latency, "progress": mi.Progress,
+		"fields": schemaFieldsWire(mi.Index.SchemaFields()),
+	})
+}
+
+func (s *MultiServer) deleteIndexByIDFH(c fh.Ctx) error {
+	id := cleanIndexID(c.Param("id"))
+	if s.Manager.DeleteAlias(id) {
+		s.recordAudit("alias.delete", actorOf(c), id, "ok")
+		return c.JSON(map[string]any{"ok": true, "alias_deleted": id})
+	}
+	if !s.Manager.Remove(id) {
+		return fhError(c, 404, "index not found")
+	}
+	s.recordAudit("index.delete", actorOf(c), id, "ok")
+	return c.JSON(map[string]any{"ok": true})
+}
+
+func (s *MultiServer) closeIndexFH(c fh.Ctx) error {
+	if !s.Manager.CloseIndex(c.Param("id")) {
+		return fhError(c, 404, "index not found")
+	}
+	s.recordAudit("index.close", actorOf(c), c.Param("id"), "ok")
+	return c.JSON(map[string]any{"ok": true, "closed": true})
+}
+
+func (s *MultiServer) openIndexFH(c fh.Ctx) error {
+	if !s.Manager.OpenIndex(c.Param("id")) {
+		return fhError(c, 404, "index not found")
+	}
+	s.recordAudit("index.open", actorOf(c), c.Param("id"), "ok")
+	return c.JSON(map[string]any{"ok": true, "closed": false})
+}
+
+func (s *MultiServer) reindexFH(c fh.Ctx) error {
+	var req struct {
+		Target string `json:"target"`
+	}
+	if err := decodeJSONStrict(c, &req, false); err != nil {
+		return fhError(c, 400, err.Error())
+	}
+	if !ValidIndexID(cleanIndexID(req.Target)) {
+		return fhError(c, 400, "invalid target index id")
+	}
+	if err := s.Manager.CloneIndex(c.Param("id"), req.Target); err != nil {
+		return fhError(c, upstreamStatus(err), err.Error())
+	}
+	s.recordAudit("index.reindex", actorOf(c), c.Param("id")+"->"+req.Target, "ok")
+	return c.Status(201).JSON(map[string]any{"ok": true, "source": c.Param("id"), "target": cleanIndexID(req.Target)})
+}
+
+func (s *MultiServer) listAliasesFH(c fh.Ctx) error {
+	return c.JSON(map[string]any{"aliases": s.Manager.ListAliases()})
+}
+
+func (s *MultiServer) putAliasFH(c fh.Ctx) error {
+	var req struct {
+		Index string `json:"index"`
+	}
+	if err := decodeJSONStrict(c, &req, false); err != nil {
+		return fhError(c, 400, err.Error())
+	}
+	alias := cleanIndexID(c.Param("alias"))
+	if err := s.Manager.SetAlias(alias, req.Index); err != nil {
+		return fhError(c, upstreamStatus(err), err.Error())
+	}
+	s.recordAudit("alias.put", actorOf(c), alias+"->"+req.Index, "ok")
+	return c.JSON(map[string]any{"ok": true, "alias": alias, "index": cleanIndexID(req.Index)})
+}
+
+func (s *MultiServer) deleteAliasFH(c fh.Ctx) error {
+	if !s.Manager.DeleteAlias(c.Param("alias")) {
+		return fhError(c, 404, "alias not found")
+	}
+	s.recordAudit("alias.delete", actorOf(c), c.Param("alias"), "ok")
+	return c.JSON(map[string]any{"ok": true})
+}
+
+func (s *MultiServer) auditLogFH(c fh.Ctx) error {
+	return c.JSON(map[string]any{"audit": s.auditEntries()})
+}
+
+func (s *MultiServer) analyzeIndexFH(c fh.Ctx) error {
+	return s.withIndexFH(c, func(c fh.Ctx, ix *Index, _ string) error {
+		var body struct {
+			Field string `json:"field"`
+			Text  string `json:"text"`
+		}
+		if err := decodeJSONStrict(c, &body, false); err != nil {
+			return fhError(c, 400, err.Error())
+		}
+		if body.Field != "" {
+			if _, ok := ix.cfg.Schema.Fields[body.Field]; !ok {
+				return fhError(c, 400, "unknown field")
+			}
+		}
+		return c.JSON(map[string]any{"tokens": ix.Analyze(body.Field, body.Text)})
+	})
+}
+
+func (s *MultiServer) suggestIndexFH(c fh.Ctx) error {
+	return s.withIndexFH(c, func(c fh.Ctx, ix *Index, _ string) error {
+		var body struct {
+			Field string `json:"field"`
+			Text  string `json:"text"`
+			Limit int    `json:"limit,omitempty"`
+		}
+		if err := decodeJSONStrict(c, &body, false); err != nil {
+			return fhError(c, 400, err.Error())
+		}
+		if body.Field != "" {
+			if _, ok := ix.cfg.Schema.Fields[body.Field]; !ok {
+				return fhError(c, 400, "unknown field")
+			}
+		}
+		return c.JSON(map[string]any{"suggestions": suggestTerms(ix, body.Field, body.Text, body.Limit)})
+	})
+}
+
+func (s *MultiServer) getDocumentFH(c fh.Ctx) error {
+	return s.withIndexFH(c, func(c fh.Ctx, ix *Index, _ string) error {
+		doc, ok := ix.Get(strings.Clone(c.Param("docid")))
+		if !ok {
+			return fhError(c, 404, "document not found")
+		}
+		return c.JSON(map[string]any{"id": c.Param("docid"), "doc": doc})
+	})
+}
+
+func (s *MultiServer) patchDocumentFH(c fh.Ctx) error {
+	if err := s.requireMemoryStorageFH(c, "document update"); err != nil {
+		return err
+	}
+	return s.withIndexFH(c, func(c fh.Ctx, ix *Index, _ string) error {
+		id := strings.Clone(c.Param("docid"))
+		existing, ok := ix.Get(id)
+		if !ok {
+			return fhError(c, 404, "document not found")
+		}
+		var patch Document
+		if err := decodeJSONStrict(c, &patch, false); err != nil {
+			return fhError(c, 400, err.Error())
+		}
+		// Accept {"doc":{...}} wrapper too.
+		if inner, ok := patch["doc"].(map[string]any); ok && len(patch) == 1 {
+			patch = Document(inner)
+		}
+		for k, v := range patch {
+			existing[k] = v
+		}
+		if err := ix.Upsert(id, existing); err != nil {
+			return fhError(c, 400, err.Error())
+		}
+		return c.JSON(map[string]any{"ok": true, "id": id, "doc": existing})
+	})
+}
+
+func (s *MultiServer) bulkIndexFH(c fh.Ctx) error {
+	if err := s.requireMemoryStorageFH(c, "bulk ingest"); err != nil {
+		return err
+	}
+	return s.withIndexFH(c, func(c fh.Ctx, ix *Index, id string) error {
+		if key := c.Get("Idempotency-Key"); key != "" {
+			if entry, ok := s.idempotency.get("bulk:" + id + ":" + key); ok {
+				c.Type("application/json")
+				return c.Status(entry.status).Send(entry.body)
+			}
+		}
+		result, status, err := applyBulkNDJSON(c.Context(), ix, c.Body())
+		if err != nil {
+			return fhError(c, status, err.Error())
+		}
+		body, _ := json.Marshal(result)
+		if key := c.Get("Idempotency-Key"); key != "" {
+			s.idempotency.put("bulk:"+id+":"+key, 200, body)
+		}
+		s.recordAudit("index.bulk", actorOf(c), id, "ok")
+		c.Type("application/json")
+		return c.Send(body)
+	})
+}
+
+func (s *MultiServer) deleteByQueryFH(c fh.Ctx) error {
+	if err := s.requireMemoryStorageFH(c, "delete-by-query"); err != nil {
+		return err
+	}
+	return s.withIndexFH(c, func(c fh.Ctx, ix *Index, id string) error {
+		var q WireQuery
+		if err := decodeJSONStrict(c, &q, false); err != nil {
+			return fhError(c, 400, err.Error())
+		}
+		if err := q.validate(ix, 0); err != nil {
+			return fhError(c, 400, err.Error())
+		}
+		deleted := 0
+		after := DocID(0)
+		for {
+			_, hits := ix.SearchInto(SearchRequest{Query: q.ToQuery(), Limit: 1000, AfterDocID: after}, nil)
+			if len(hits) == 0 {
+				break
+			}
+			for _, h := range hits {
+				after = h.DocID
+				if h.ID != "" {
+					if err := ix.Delete(h.ID); err == nil {
+						deleted++
+					}
+				}
+			}
+			if len(hits) < 1000 {
+				break
+			}
+		}
+		s.recordAudit("index.delete_by_query", actorOf(c), id, "ok")
+		return c.JSON(map[string]any{"ok": true, "deleted": deleted})
+	})
+}
+
+func (s *MultiServer) exportIndexFH(c fh.Ctx) error {
+	return s.withIndexFH(c, func(c fh.Ctx, ix *Index, _ string) error {
+		limit := ParseIntDefault(c.Query("limit"), 10000)
+		if limit <= 0 || limit > 100000 {
+			return fhError(c, 400, "limit must be between 1 and 100000")
+		}
+		c.Type("application/x-ndjson")
+		pr, pw := io.Pipe()
+		go func() {
+			defer pw.Close()
+			enc := json.NewEncoder(pw)
+			after := DocID(0)
+			sent := 0
+			for sent < limit {
+				page := 1000
+				if limit-sent < page {
+					page = limit - sent
+				}
+				_, hits := ix.SearchInto(SearchRequest{Query: MatchAll{}, Limit: page, AfterDocID: after, WithDocs: true}, nil)
+				if len(hits) == 0 {
+					break
+				}
+				for _, h := range hits {
+					after = h.DocID
+					if err := enc.Encode(map[string]any{"_id": h.ID, "doc": h.Doc}); err != nil {
+						return
+					}
+					sent++
+				}
+				if len(hits) < page {
+					break
+				}
+			}
+		}()
+		return c.SendStream(pr)
+	})
+}
+
+func (s *MultiServer) msearchFH(c fh.Ctx) error {
+	var req struct {
+		Searches []struct {
+			Index string    `json:"index"`
+			Query WireQuery `json:"query"`
+		} `json:"searches"`
+	}
+	if err := decodeJSONStrict(c, &req, false); err != nil {
+		return fhError(c, 400, err.Error())
+	}
+	if len(req.Searches) == 0 || len(req.Searches) > 64 {
+		return fhError(c, 400, "searches must contain 1-64 entries")
+	}
+	allowedIndexes, _ := c.Locals("api_user_indexes").([]string)
+	results := make([]any, 0, len(req.Searches))
+	for _, search := range req.Searches {
+		if len(allowedIndexes) > 0 {
+			allowed := false
+			for _, allowedID := range allowedIndexes {
+				if allowedID == "*" || allowedID == s.Manager.ResolveID(search.Index) {
+					allowed = true
+					break
+				}
+			}
+			if !allowed {
+				results = append(results, map[string]any{"index": search.Index, "error": map[string]any{"code": "forbidden", "message": "index not allowed for this API key"}})
+				continue
+			}
+		}
+		ix, ok := s.Manager.Get(search.Index)
+		if !ok {
+			results = append(results, map[string]any{"index": search.Index, "error": map[string]any{"code": "not_found", "message": "index not found"}})
+			continue
+		}
+		if err := search.Query.validate(ix, 0); err != nil {
+			results = append(results, map[string]any{"index": search.Index, "error": map[string]any{"code": "bad_request", "message": safeErrorMessage(400, err.Error())}})
+			continue
+		}
+		limit := (&Server{Index: ix}).sanitizeLimit(search.Query.Limit)
+		mreq := search.Query.toSearchRequest(limit, true, true)
+		var mAgg *Result
+		if search.Query.PostFilter != nil && search.Query.wantsAggregates() {
+			aggReq := mreq
+			aggReq.Limit = 1
+			aggReq.Offset = 0
+			r2, _ := ix.SearchInto(aggReq, nil)
+			mAgg = &r2
+			mreq = search.Query.postFilterRequest(mreq)
+		} else if search.Query.PostFilter != nil {
+			mreq = search.Query.postFilterRequest(mreq)
+		}
+		res, hits := ix.SearchInto(mreq, nil)
+		_ = hits
+		if mAgg != nil {
+			res.Facets = mAgg.Facets
+			res.Aggregations = mAgg.Aggregations
+		}
+		entry := map[string]any{"index": search.Index, "total": res.Total, "hits": res.Hits, "facets": res.Facets}
+		if len(res.Aggregations) > 0 {
+			entry["aggregations"] = res.Aggregations
+		}
+		if res.NextSearchAfter != "" {
+			entry["next_search_after"] = res.NextSearchAfter
+		}
+		results = append(results, entry)
+	}
+	return c.JSON(map[string]any{"results": results})
+}
+
+func (s *MultiServer) openAPIFH(c fh.Ctx) error {
+	c.Type("application/json")
+	return c.Send([]byte(openAPISpecJSON))
 }

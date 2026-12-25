@@ -1,9 +1,6 @@
-package pkg
+package lookupx
 
-import (
-	"strings"
-	"unicode"
-)
+import "strings"
 
 func normalize(s string, lower bool) string {
 	s = strings.TrimSpace(s)
@@ -35,22 +32,17 @@ func lowerNoAlloc(s string) string {
 
 func tokenize(s string, lower bool, dst []string) []string {
 	dst = dst[:0]
-	if lower {
-		s = lowerNoAlloc(s)
-	}
-	start := -1
-	for i, r := range s {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-' || r == '@' || r == '.' {
-			if start < 0 {
-				start = i
-			}
-		} else if start >= 0 {
-			dst = append(dst, s[start:i])
-			start = -1
+	// ASCII fast path without offset bookkeeping.
+	if isASCII(s) {
+		var toks [64]AnalyzedToken
+		out := tokenizeASCII(s, lower, toks[:0])
+		for _, t := range out {
+			dst = append(dst, t.Term)
 		}
+		return dst
 	}
-	if start >= 0 {
-		dst = append(dst, s[start:])
+	for _, t := range tokenizeOffsets(s, lower, nil) {
+		dst = append(dst, t.Term)
 	}
 	return dst
 }

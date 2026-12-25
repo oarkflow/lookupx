@@ -1,4 +1,4 @@
-package pkg
+package lookupx
 
 import (
 	"errors"
@@ -335,3 +335,35 @@ func (ix *Index) updateTupleCompositeFromSource(rec *SourceRecord, did DocID) {
 
 // QueryPlanCache stores normalized query templates. It is intentionally small and
 // generation-safe; callers should clear it after an index generation swap.
+
+// updateTupleCompositeFromDoc keeps the tuple composite current on the
+// Document Upsert path.
+func (ix *Index) updateTupleCompositeFromDoc(did DocID, doc Document) {
+	ex := extras(ix)
+	ex.mu.RLock()
+	c := ex.composite
+	ex.mu.RUnlock()
+	if c == nil {
+		return
+	}
+	term := valueString(doc["term"])
+	dateKey := valueString(doc["date_key"])
+	source := valueString(doc["source"])
+	if source == "" {
+		source = valueString(doc["code_system"])
+	}
+	var wi uint64
+	switch v := doc["group_id"].(type) {
+	case float64:
+		wi = uint64(v)
+	case int:
+		wi = uint64(v)
+	case int64:
+		wi = uint64(v)
+	case string:
+		wi, _ = strconv.ParseUint(v, 10, 32)
+	}
+	if term != "" && wi > 0 && dateKey != "" {
+		c.Add(term, uint32(wi), dateKey, source, did)
+	}
+}

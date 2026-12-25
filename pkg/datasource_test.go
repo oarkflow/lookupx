@@ -1,4 +1,4 @@
-package pkg
+package lookupx
 
 import (
 	"context"
@@ -432,7 +432,7 @@ index "test_idx" {
   schema "record"
   datasource "test_ds"
 
-  lookup_rule "DOS" {
+  lookup_rule "ASOF" {
     target_field "effective_date"
     operator "gte"
   }
@@ -478,7 +478,7 @@ index "test_idx" {
 	if idx.Bulk.BatchSize != 1024 {
 		t.Fatalf("expected bulk.batch_size=1024, got %d", idx.Bulk.BatchSize)
 	}
-	if len(idx.ToConfig().LookupRules) != 1 || idx.ToConfig().LookupRules[0] != (LookupRule{Parameter: "DOS", Field: "effective_date", Operator: "gte"}) {
+	if len(idx.ToConfig().LookupRules) != 1 || idx.ToConfig().LookupRules[0] != (LookupRule{Parameter: "ASOF", Field: "effective_date", Operator: "gte"}) {
 		t.Fatalf("lookup rule did not parse/map from BCL: %#v", idx.ToConfig().LookupRules)
 	}
 }
@@ -688,39 +688,39 @@ index "file_idx" {
 	}
 }
 
-func TestClearBCLConfigDeclaresTermSearchFields(t *testing.T) {
+func TestExampleBCLConfigDeclaresTermSearchFields(t *testing.T) {
 	cfg, err := LoadBCLConfig(filepath.Join("..", "config", "lookupx.bcl"), nil)
 	if err != nil {
 		t.Fatalf("LoadBCLConfig: %v", err)
 	}
-	if len(cfg.Indexes) == 0 {
-		t.Fatal("expected configured indexes")
+	want := map[string][]string{
+		"products": {"sku", "title", "description"},
+		"articles": {"title", "body"},
 	}
-	dosRuleIndexes := map[string]bool{"cpt": true, "hcpcs": true, "dx-icd10": true, "dx-icd10-pcs": true, "special-fac": true, "special-pro": true}
+	if len(cfg.Indexes) != len(want) {
+		t.Fatalf("expected %d configured indexes, got %d", len(want), len(cfg.Indexes))
+	}
 	for _, idx := range cfg.Indexes {
 		fields := idx.ToConfig().Schema.Fields
-		for _, name := range []string{"code", "code_no_period", "description", "fulltext"} {
+		for _, name := range want[idx.ID] {
 			if opt, ok := fields[name]; !ok || !opt.TermSearch {
 				t.Errorf("index %q field %q is not configured for term search", idx.ID, name)
 			}
 		}
-		if opt := fields["work_item_uid"]; opt.TermSearch {
-			t.Errorf("index %q work_item_uid should remain a field-value filter, not a term-search field", idx.ID)
-		}
-		if dosRuleIndexes[idx.ID] {
-			if len(idx.ToConfig().LookupRules) != 1 || idx.ToConfig().LookupRules[0] != (LookupRule{Parameter: "DOS", Field: "effective_date", Operator: "latest_gte", GroupBy: "code"}) {
-				t.Errorf("index %q should map DOS to the latest effective_date per code: %#v", idx.ID, idx.ToConfig().LookupRules)
+		// Non-term-search fields stay field-value filters.
+		for name, opt := range fields {
+			isWant := false
+			for _, w := range want[idx.ID] {
+				if w == name {
+					isWant = true
+				}
 			}
-			if fields["effective_date"].Kind != FieldTime {
-				t.Errorf("index %q effective_date must be a time field", idx.ID)
+			if !isWant && opt.TermSearch {
+				t.Errorf("index %q field %q should not be a term-search field", idx.ID, name)
 			}
 		}
 	}
 }
-
-// ---------------------------------------------------------------------------
-// BuildFromBCLConfig integration test
-// ---------------------------------------------------------------------------
 
 func TestBuildFromBCLConfig(t *testing.T) {
 	src := []byte(`

@@ -1,10 +1,9 @@
-package pkg
+package lookupx
 
 import (
 	"errors"
 	"fmt"
 	"math"
-	"os"
 )
 
 type FieldID uint16
@@ -185,18 +184,36 @@ func (w *RowWriter) text(fid FieldID, value string, normalized bool) {
 	if sf.opt.StoredOnly {
 		return
 	}
-	if sf.analyzeFn != nil && hasNoSynonyms() {
-		w.ix.tokens = sf.analyzeFn(v, w.ix.tokens)
-	} else {
-		w.ix.tokens = analyzeWith(sf.opt, v, w.ix.tokens)
-	}
-	for pos, t := range w.ix.tokens {
-		addTerm(sf.fi, t, w.did, sf.opt.Fuzzy)
-		if sf.opt.Phrase {
-			addPos(sf.fi, t, w.did, uint32(pos))
+	// Position-sensitive analyzers (composable specs, synonyms, shingles)
+	// must keep same-position expansions; the terms-only fast path would
+	// assign sequential positions and break phrase semantics.
+	if _, isSpec := analyzers[sf.opt.Analyzer].(AnalyzerSpec); isSpec || !hasNoSynonyms() || len(sf.opt.Synonyms) > 0 {
+		toks := analyzeTokens(sf.opt, v, false)
+		w.ix.tokens = w.ix.tokens[:0]
+		for _, tok := range toks {
+			w.ix.tokens = append(w.ix.tokens, tok.Term)
+			addTerm(sf.fi, tok.Term, w.did, sf.opt.Fuzzy)
+			if sf.opt.Phrase {
+				addPos(sf.fi, tok.Term, w.did, uint32(tok.Position))
+			}
+			if !sf.noDerived {
+				w.ix.indexDerivedLocked(sf.fi, sf.opt, tok.Term, w.did)
+			}
 		}
-		if !sf.noDerived {
-			w.ix.indexDerivedLocked(sf.fi, sf.opt, t, w.did)
+	} else {
+		if sf.analyzeFn != nil {
+			w.ix.tokens = sf.analyzeFn(v, w.ix.tokens)
+		} else {
+			w.ix.tokens = analyzeWith(sf.opt, v, w.ix.tokens)
+		}
+		for pos, t := range w.ix.tokens {
+			addTerm(sf.fi, t, w.did, sf.opt.Fuzzy)
+			if sf.opt.Phrase {
+				addPos(sf.fi, t, w.did, uint32(pos))
+			}
+			if !sf.noDerived {
+				w.ix.indexDerivedLocked(sf.fi, sf.opt, t, w.did)
+			}
 		}
 	}
 	w.ix.recordTextStatsLocked(sf.fi, w.did, w.ix.tokens)
@@ -471,8 +488,8 @@ func (ix *Index) UpsertKeywordNumericRow(id string, skuH, tenantH KeywordField, 
 }
 
 func (ix *Index) validateLookupHandles(key, group KeywordField, price NumericField) error {
-	if ix.closed {
-		return os.ErrClosed
+	if err := ix.guardMutationLocked(); err != nil {
+		return err
 	}
 	if key.sf == nil || group.sf == nil || price.sf == nil || key.sf == group.sf ||
 		ix.fieldByID(key.sf.id) != key.sf || ix.fieldByID(group.sf.id) != group.sf || ix.fieldByID(price.sf.id) != price.sf ||

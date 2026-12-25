@@ -1,4 +1,4 @@
-package pkg
+package lookupx
 
 import (
 	"fmt"
@@ -125,7 +125,7 @@ func (s *MultiServer) updateAdminIndexEditor(c fh.Ctx) error {
 	}
 	id := c.Param("id")
 	var req updateAdminIndexEditorRequest
-	if err := c.BodyParser(&req); err != nil {
+	if err := decodeJSONStrict(c, &req, false); err != nil {
 		return fhError(c, 400, "invalid index configuration")
 	}
 	if len(req.IndexBlock) > 1<<20 || len(req.Database) > 16<<10 || len(req.SQLQuery) > 1<<20 {

@@ -1,4 +1,4 @@
-package pkg
+package lookupx
 
 import (
 	"crypto/rand"
@@ -20,22 +20,111 @@ import (
 
 const (
 	apiUserRegistryKey = "lookupx_api_users"
-	readScope          = "lookup:read"
-	writeScope         = "lookup:write"
+	// Legacy scopes (back-compat): lookup:read -> search:read only;
+	// lookup:write -> all scopes below (it previously allowed everything).
+	readScope  = "lookup:read"
+	writeScope = "lookup:write"
+	// Split scopes for new keys.
+	ScopeSearchRead      = "search:read"
+	ScopeDocsWrite       = "docs:write"
+	ScopeIndexAdmin      = "index:admin"
+	ScopeDatasourceAdmin = "datasource:admin"
 )
 
+var allScopes = []string{ScopeSearchRead, ScopeDocsWrite, ScopeIndexAdmin, ScopeDatasourceAdmin}
+
+// expandScopes maps legacy scopes to split scopes.
+func expandScopes(scopes []string) map[string]bool {
+	set := make(map[string]bool, len(scopes))
+	for _, scope := range scopes {
+		switch scope {
+		case readScope:
+			set[ScopeSearchRead] = true
+		case writeScope:
+			for _, s := range allScopes {
+				set[s] = true
+			}
+		default:
+			set[scope] = true
+		}
+	}
+	return set
+}
+
+// requiredScopeFor classifies a request. DSN-accepting and datasource
+// endpoints require datasource:admin; index lifecycle requires index:admin;
+// document mutations require docs:write; reads/search require search:read.
+func requiredScopeFor(method, path string) string {
+	p := strings.TrimSuffix(path, "/")
+	switch {
+	case p == "/v1/infer-columns" || p == "/v1/auto-index":
+		return ScopeDatasourceAdmin
+	case strings.HasSuffix(p, "/reload-sql") || strings.HasSuffix(p, "/reload-table") ||
+		strings.HasSuffix(p, "/reload-file") || strings.HasSuffix(p, "/reload") ||
+		strings.HasSuffix(p, "/reload-async") || strings.HasSuffix(p, "/rebuild"):
+		return ScopeDatasourceAdmin
+	case p == "/v1/plan" || strings.HasSuffix(p, "/plan"):
+		return ScopeIndexAdmin
+	case strings.Contains(p, "/replication/"):
+		return ScopeIndexAdmin
+	case strings.Contains(p, "/percolator/queries"):
+		if method == "GET" || method == "HEAD" {
+			return ScopeSearchRead
+		}
+		return ScopeDocsWrite
+	case strings.HasSuffix(p, "/percolator/match"):
+		return ScopeSearchRead
+	case strings.Contains(p, "/docs/") || strings.HasSuffix(p, "/bulk") || strings.HasSuffix(p, "/delete-by-query"):
+		if method == "GET" || method == "HEAD" {
+			return ScopeSearchRead
+		}
+		return ScopeDocsWrite
+	case method == "GET" || method == "HEAD" || method == "OPTIONS":
+		return ScopeSearchRead
+	case strings.HasSuffix(p, "/search") || strings.HasSuffix(p, "/count") ||
+		strings.HasSuffix(p, "/validate") || strings.HasSuffix(p, "/analyze") ||
+		strings.HasSuffix(p, "/suggest") || p == "/v1/msearch" || strings.HasSuffix(p, "/export"):
+		return ScopeSearchRead
+	case p == "/v1/indexes" || strings.HasPrefix(p, "/v1/aliases") ||
+		strings.HasSuffix(p, "/freeze") || strings.HasSuffix(p, "/persist") ||
+		strings.HasSuffix(p, "/compact") || strings.HasSuffix(p, "/repair") ||
+		strings.HasSuffix(p, "/restore") || strings.HasSuffix(p, "/snapshot") ||
+		strings.HasSuffix(p, "/close") || strings.HasSuffix(p, "/open") ||
+		strings.HasSuffix(p, "/reindex") || strings.HasSuffix(p, "/clone") ||
+		strings.Contains(p, "/tasks/"):
+		return ScopeIndexAdmin
+	default:
+		return ScopeIndexAdmin
+	}
+}
+
+// indexIDFromPath extracts {id} from /v1/indexes/{id}/... paths.
+func indexIDFromPath(path string) string {
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	if len(parts) >= 3 && parts[0] == "v1" && parts[1] == "indexes" {
+		return parts[2]
+	}
+	return ""
+}
+
 type APIUser struct {
-	ID        string    `json:"id"`
-	Name      string    `json:"name"`
-	Enabled   bool      `json:"enabled"`
-	Scopes    []string  `json:"scopes"`
+	ID      string   `json:"id"`
+	Name    string   `json:"name"`
+	Enabled bool     `json:"enabled"`
+	Scopes  []string `json:"scopes"`
+	// Indexes restricts the user (and their keys) to these index IDs/aliases.
+	// Empty means all indexes.
+	Indexes   []string  `json:"indexes,omitempty"`
+	Tenant    string    `json:"tenant,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
 }
 
 type createAPIUserRequest struct {
-	ID     string   `json:"id"`
-	Name   string   `json:"name"`
-	Scopes []string `json:"scopes"`
+	ID      string   `json:"id"`
+	Name    string   `json:"name"`
+	Scopes  []string `json:"scopes"`
+	Indexes []string `json:"indexes,omitempty"`
+	Tenant  string   `json:"tenant,omitempty"`
 }
 
 type createAPIKeyRequest struct {
@@ -90,7 +179,7 @@ func (a *adminAuth) initRegistry(server *MultiServer) error {
 		if _, exists := a.keys[id]; exists {
 			continue
 		}
-		a.keys[id] = apikey.KeyRecord{ID: id, Name: "Configured bootstrap key", Hash: hash, SubjectID: adminUser, Scopes: []string{readScope, writeScope}}
+		a.keys[id] = apikey.KeyRecord{ID: id, Name: "Configured bootstrap key", Hash: hash, SubjectID: adminUser, Scopes: append([]string(nil), allScopes...)}
 		keysChanged = true
 	}
 	if keysChanged || a.keys == nil {
@@ -113,7 +202,7 @@ func (a *adminAuth) initRegistry(server *MultiServer) error {
 		if id == "" {
 			id = "admin"
 		}
-		a.users[id] = APIUser{ID: id, Name: "Admin", Enabled: true, Scopes: []string{readScope, writeScope}, CreatedAt: time.Now().UTC()}
+		a.users[id] = APIUser{ID: id, Name: "Admin", Enabled: true, Scopes: append([]string(nil), allScopes...), CreatedAt: time.Now().UTC()}
 		if err := a.saveUsersLocked(); err != nil {
 			return err
 		}
@@ -141,49 +230,73 @@ func (a *adminAuth) saveUsersLocked() error {
 	return a.registry.Set(apiUserRegistryKey, b, 0)
 }
 
-func (a *adminAuth) validateAPIKey(c fh.Ctx) bool {
+// validateAPIKey returns (authenticated, authorized). Authenticated but
+// under-scoped / wrong-index / rate-limited requests are 403/429, not 401.
+func (a *adminAuth) validateAPIKey(c fh.Ctx) (bool, bool) {
 	key := strings.TrimSpace(c.Get("X-API-Key"))
 	if key == "" {
-		authorization := strings.TrimSpace(c.Get("Authorization"))
+		authorization := c.Get("Authorization")
 		if len(authorization) >= 7 && strings.EqualFold(authorization[:7], "Bearer ") {
 			key = strings.TrimSpace(authorization[7:])
 		}
 	}
 	if key == "" {
-		return false
+		return false, false
 	}
 	id, _ := apikey.SplitKey(key)
 	a.mu.RLock()
 	rec, exists := a.keys[id]
-	if !exists || !apikey.VerifyRecord(c, key, rec) {
+	verified := exists && apikey.VerifyRecord(c, key, rec)
+	if !verified {
+		// Fall back to scanning only when the embedded ID does not resolve
+		// (legacy bootstrap keys have no embedded ID).
 		for _, candidate := range a.keys {
 			if apikey.VerifyRecord(c, key, candidate) {
-				rec, exists = candidate, true
+				rec, verified = candidate, true
 				break
 			}
 		}
 	}
 	user := a.users[rec.SubjectID]
 	a.mu.RUnlock()
-	if !exists || !user.Enabled || !apikey.VerifyRecord(c, key, rec) {
-		return false
+	if !verified || rec.Revoked || !user.Enabled {
+		return false, false
 	}
-	need := readScope
-	path := c.Path()
-	readOnlyPost := strings.HasSuffix(path, "/search") || strings.HasSuffix(path, "/count") || strings.HasSuffix(path, "/validate") || path == "/v1/infer-columns"
-	if !readOnlyPost && c.Method() != "GET" && c.Method() != "HEAD" && c.Method() != "OPTIONS" {
-		need = writeScope
+	// Per-index / tenant scoping (alias resolved to concrete index first).
+	if idx := indexIDFromPath(c.Path()); idx != "" && len(user.Indexes) > 0 {
+		if a.server != nil && a.server.Manager != nil {
+			idx = a.server.Manager.ResolveID(idx)
+		}
+		allowed := false
+		for _, allowedID := range user.Indexes {
+			if allowedID == "*" || allowedID == idx {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return true, false
+		}
 	}
-	return hasRequiredScopes(rec.Scopes, []string{need})
+	if !hasRequiredScopes(rec.Scopes, []string{requiredScopeFor(c.Method(), c.Path())}) {
+		return true, false
+	}
+	// Rate limit per key + IP.
+	if !a.allowAPIRequest(rec.ID, c.IP()) {
+		c.Locals("rate_limited", true)
+		return true, false
+	}
+	a.touchKey(rec.ID)
+	c.Locals("api_user", user.ID)
+	c.Locals("api_tenant", user.Tenant)
+	c.Locals("api_user_indexes", user.Indexes)
+	return true, true
 }
 
 func hasRequiredScopes(have, need []string) bool {
-	set := make(map[string]struct{}, len(have))
-	for _, value := range have {
-		set[value] = struct{}{}
-	}
+	set := expandScopes(have)
 	for _, value := range need {
-		if _, ok := set[value]; !ok {
+		if !set[value] {
 			return false
 		}
 	}
@@ -229,7 +342,7 @@ func (a *adminAuth) createAPIUser(c fh.Ctx) error {
 		return err
 	}
 	var req createAPIUserRequest
-	if err := c.BodyParser(&req); err != nil {
+	if err := decodeJSONStrict(c, &req, false); err != nil {
 		return fhError(c, 400, "invalid user request")
 	}
 	req.ID, req.Name = strings.TrimSpace(req.ID), strings.TrimSpace(req.Name)
@@ -245,12 +358,13 @@ func (a *adminAuth) createAPIUser(c fh.Ctx) error {
 	if _, exists := a.users[req.ID]; exists {
 		return fhError(c, 409, "user already exists")
 	}
-	user := APIUser{ID: req.ID, Name: req.Name, Enabled: true, Scopes: scopes, CreatedAt: time.Now().UTC()}
+	user := APIUser{ID: req.ID, Name: req.Name, Enabled: true, Scopes: scopes, Indexes: req.Indexes, Tenant: strings.TrimSpace(req.Tenant), CreatedAt: time.Now().UTC()}
 	a.users[user.ID] = user
 	if err := a.saveUsersLocked(); err != nil {
 		delete(a.users, user.ID)
 		return fhError(c, 500, "could not save API user")
 	}
+	a.audit("apiuser.create", actorOf(c), user.ID, "ok")
 	return c.Status(201).JSON(user)
 }
 
@@ -279,6 +393,7 @@ func (a *adminAuth) disableAPIUser(c fh.Ctx) error {
 	if err := a.saveKeysLocked(); err != nil {
 		return fhError(c, 500, "could not revoke user keys")
 	}
+	a.audit("apiuser.disable", actorOf(c), id, "ok")
 	return c.Status(204).SendString("")
 }
 
@@ -287,10 +402,18 @@ func (a *adminAuth) listAPIKeys(c fh.Ctx) error {
 		return err
 	}
 	a.mu.RLock()
-	records := make([]apikey.KeyRecord, 0, len(a.keys))
+	type keyView struct {
+		apikey.KeyRecord
+		LastUsedAt *time.Time `json:"last_used_at,omitempty"`
+	}
+	records := make([]keyView, 0, len(a.keys))
 	for _, rec := range a.keys {
 		rec.Hash = ""
-		records = append(records, rec)
+		view := keyView{KeyRecord: rec}
+		if last, ok := a.keyLastUsed(rec.ID); ok {
+			view.LastUsedAt = &last
+		}
+		records = append(records, view)
 	}
 	a.mu.RUnlock()
 	return c.JSON(records)
@@ -301,7 +424,7 @@ func (a *adminAuth) createAPIKey(c fh.Ctx) error {
 		return err
 	}
 	var req createAPIKeyRequest
-	if err := c.BodyParser(&req); err != nil {
+	if err := decodeJSONStrict(c, &req, false); err != nil {
 		return fhError(c, 400, "invalid API key request")
 	}
 	req.UserID, req.Name = strings.TrimSpace(req.UserID), strings.TrimSpace(req.Name)
@@ -339,12 +462,13 @@ func (a *adminAuth) createAPIKey(c fh.Ctx) error {
 		}
 		allowedIPs = append(allowedIPs, raw)
 	}
-	rec := apikey.KeyRecord{ID: id, Name: req.Name, Hash: hash, Prefix: id, SubjectID: user.ID, Scopes: append([]string(nil), user.Scopes...), ExpiresAt: expires, AllowedIPs: allowedIPs}
+	rec := apikey.KeyRecord{ID: id, Name: req.Name, Hash: hash, Prefix: id, TenantID: user.Tenant, SubjectID: user.ID, Scopes: append([]string(nil), user.Scopes...), ExpiresAt: expires, AllowedIPs: allowedIPs}
 	a.keys[id] = rec
 	if err := a.saveKeysLocked(); err != nil {
 		delete(a.keys, id)
 		return fhError(c, 500, "could not save API key")
 	}
+	a.audit("apikey.create", actorOf(c), id, "ok")
 	return c.Status(201).JSON(map[string]any{"id": id, "name": req.Name, "user_id": user.ID, "key": key, "expires_at": expires})
 }
 
@@ -384,6 +508,7 @@ func (a *adminAuth) rotateAPIKey(c fh.Ctx) error {
 		a.keys[id] = old
 		return fhError(c, 500, "could not save rotated API key")
 	}
+	a.audit("apikey.rotate", actorOf(c), id+"->"+newID, "ok")
 	return c.Status(201).JSON(map[string]any{
 		"id": newID, "name": replacement.Name, "user_id": replacement.SubjectID,
 		"key": key, "expires_at": replacement.ExpiresAt, "rotated_from": id,
@@ -406,6 +531,7 @@ func (a *adminAuth) revokeAPIKey(c fh.Ctx) error {
 	if err := a.saveKeysLocked(); err != nil {
 		return fhError(c, 500, "could not revoke API key")
 	}
+	a.audit("apikey.revoke", actorOf(c), id, "ok")
 	return c.Status(204).SendString("")
 }
 
@@ -437,15 +563,15 @@ func generateManagedAPIKey(existing map[string]apikey.KeyRecord) (key, id, hash 
 
 func normalizeScopes(scopes []string) ([]string, error) {
 	if len(scopes) == 0 {
-		scopes = []string{readScope, writeScope}
+		scopes = append([]string(nil), allScopes...)
 	}
-	allowed := map[string]bool{readScope: true, writeScope: true}
+	allowed := map[string]bool{readScope: true, writeScope: true, ScopeSearchRead: true, ScopeDocsWrite: true, ScopeIndexAdmin: true, ScopeDatasourceAdmin: true}
 	result := make([]string, 0, len(scopes))
 	seen := make(map[string]bool)
 	for _, scope := range scopes {
 		scope = strings.TrimSpace(scope)
 		if !allowed[scope] {
-			return nil, errors.New("scopes may only include lookup:read and lookup:write")
+			return nil, errors.New("scopes may only include search:read, docs:write, index:admin, datasource:admin (legacy lookup:read/lookup:write also accepted)")
 		}
 		if !seen[scope] {
 			seen[scope] = true

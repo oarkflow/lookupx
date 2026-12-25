@@ -1,4 +1,4 @@
-package pkg
+package lookupx
 
 import (
 	"context"
@@ -102,8 +102,74 @@ func BenchmarkPartitionConcurrency(b *testing.B) {
 	}
 }
 
-// BenchmarkConfiguredChargeLookup exercises the BCL schema using synthetic
-// rows only. It does not open the configured database.
+// BenchmarkConfiguredCatalogLookup exercises the example BCL schema
+// (products) over partitioned persistent segments with synthetic rows.
+func BenchmarkConfiguredCatalogLookup(b *testing.B) {
+	c, err := LoadBCLConfig("../config/lookupx.bcl", nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	ctx := context.Background()
+	store := FileMMapSegmentStore{Root: b.TempDir()}
+	_ = ConfigurePartitionCache(256 << 20)
+	b.Cleanup(func() { _ = ConfigurePartitionCache(0); _ = ConfigurePartitionCache(256 << 20) })
+	cfg := c.Indexes[0].ToConfig() // products
+	cfg.InitialCapacity = 5000
+	var mans []PersistentManifest
+	for i := 0; i < 3; i++ {
+		ix, err := New(cfg)
+		if err != nil {
+			b.Fatal(err)
+		}
+		rows := make([]SourceRecord, 5000)
+		for j := range rows {
+			r := &rows[j]
+			r.ID = fmt.Sprintf("%d-%05d", i, j)
+			r.Seq = uint64(j + 1)
+			r.AddKeyword(ix.FieldID("sku"), fmt.Sprintf("sku-%05d", j%1000), true)
+			r.AddText(ix.FieldID("title"), "Wireless office keyboard", true)
+			r.AddText(ix.FieldID("description"), "Ergonomic wireless keyboard for office", true)
+			r.AddKeyword(ix.FieldID("category"), "keyboards", true)
+			r.AddNumber(ix.FieldID("price"), float64(50+j%200))
+		}
+		if _, err = ix.IndexFrom(ctx, SliceSource{Records: rows}, BulkOptions{}); err != nil {
+			b.Fatal(err)
+		}
+		man, err := store.SaveIndex(ctx, fmt.Sprint(i), ix)
+		if err != nil {
+			b.Fatal(err)
+		}
+		mans = append(mans, man)
+		ix.Close()
+	}
+	cfg.InitialCapacity = 0
+	ix, err := New(cfg)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer ix.Close()
+	for _, raw := range []string{"sku=sku-00213", "term=wireless&category=keyboards", "term=office"} {
+		q, err := ix.CompileDatasourceLookup(raw)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Run(raw, func(b *testing.B) {
+			req := SearchRequest{Query: q, Limit: 25, WithDocs: true, SkipTotal: true}
+			run := func() {
+				r, e := SearchPartitionedPersistentResult(ctx, store, mans, cfg, req, nil)
+				if e != nil || len(r.Hits) == 0 {
+					b.Fatalf("hits=%d err=%v", len(r.Hits), e)
+				}
+			}
+			run()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				run()
+			}
+		})
+	}
+}
 func BenchmarkConfiguredChargeLookup(b *testing.B) {
 	c, err := LoadBCLConfig("../config/lookupx.bcl", nil)
 	if err != nil {
@@ -131,8 +197,8 @@ func BenchmarkConfiguredChargeLookup(b *testing.B) {
 			r.AddKeyword(ix.FieldID("code_no_period"), code, true)
 			r.AddText(ix.FieldID("description"), "Office visit treatment", true)
 			r.AddText(ix.FieldID("fulltext"), "Office visit treatment", true)
-			r.AddKeyword(ix.FieldID("work_item_uid"), fmt.Sprint(35+j/1000), true)
-			r.AddKeyword(ix.FieldID("charge_type"), "ED_FACILITY", true)
+			r.AddKeyword(ix.FieldID("owner_id"), fmt.Sprint(35+j/1000), true)
+			r.AddKeyword(ix.FieldID("price_type"), "ED_FACILITY", true)
 			r.AddUnixTime(ix.FieldID("effective_date"), int64(1577836800+i*31536000))
 		}
 		if _, err = ix.IndexFrom(ctx, SliceSource{Records: rows}, BulkOptions{}); err != nil {
@@ -151,7 +217,7 @@ func BenchmarkConfiguredChargeLookup(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer ix.Close()
-	for _, raw := range []string{"code=92213", "term=office&work_item_uid=37", "term=office&work_item_uid=37&dos=2018-01-01"} {
+	for _, raw := range []string{"code=92213", "term=office&owner_id=37", "term=office&owner_id=37&asof=2018-01-01"} {
 		q, err := ix.CompileDatasourceLookup(raw)
 		if err != nil {
 			b.Fatal(err)

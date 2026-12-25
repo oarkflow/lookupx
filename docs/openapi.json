@@ -1,0 +1,2117 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "LookupX API",
+    "version": "1.0.0",
+    "description": "Scopes: search:read, docs:write, index:admin, datasource:admin. Legacy lookup:read=search:read, lookup:write=all. Errors: {ok:false,status,error:{code,message,request_id}}."
+  },
+  "servers": [
+    {
+      "url": "/"
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "apiKey": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-API-Key"
+      },
+      "bearer": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    },
+    "schemas": {
+      "WireQuery": {
+        "type": "object",
+        "description": "LookupX query JSON. type selects the query; unknown types/fields/JSON keys are rejected with 400. Request options (limit, offset, sort, facets, aggregations, highlight, explain, collapse_field, rescore, search_after, post_filter) apply on search endpoints.",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "match_all",
+              "match_none",
+              "term",
+              "terms",
+              "prefix",
+              "suffix",
+              "contains",
+              "fuzzy",
+              "fuzzy_match",
+              "phrase",
+              "proximity",
+              "range",
+              "exists",
+              "missing",
+              "cidr",
+              "domain_wildcard",
+              "compound",
+              "vector",
+              "and",
+              "or",
+              "bool",
+              "simple",
+              "match",
+              "multi_match",
+              "query_string",
+              "wildcard",
+              "regexp",
+              "geo_distance",
+              "geo_bbox",
+              "constant_score",
+              "dis_max",
+              "boosting",
+              "function_score",
+              "more_like_this",
+              "boost",
+              "span_term",
+              "span_near",
+              "span_or",
+              "span_not",
+              "intervals",
+              "terms_set",
+              "rank_feature",
+              "sparse_vector",
+              "nested",
+              "has_child",
+              "has_parent"
+            ],
+            "description": "Extended types (span/intervals/terms_set/rank_feature/sparse_vector/nested/has_child/has_parent) take type-specific data in params; see docs/http-api.md."
+          },
+          "field": {
+            "type": "string"
+          },
+          "fields": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "value": {
+            "type": "string"
+          },
+          "values": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "text": {
+            "type": "string"
+          },
+          "query_text": {
+            "type": "string"
+          },
+          "operator": {
+            "type": "string",
+            "enum": [
+              "or",
+              "and"
+            ]
+          },
+          "match_type": {
+            "type": "string",
+            "enum": [
+              "best_fields",
+              "most_fields",
+              "cross_fields",
+              "phrase"
+            ]
+          },
+          "boost": {
+            "type": "number"
+          },
+          "field_boosts": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "number"
+            }
+          },
+          "pattern": {
+            "type": "string"
+          },
+          "distance": {
+            "type": "integer"
+          },
+          "limit_terms": {
+            "type": "integer"
+          },
+          "prefix_length": {
+            "type": "integer"
+          },
+          "auto": {
+            "type": "boolean"
+          },
+          "no_transpositions": {
+            "type": "boolean"
+          },
+          "slop": {
+            "type": "integer"
+          },
+          "ordered": {
+            "type": "boolean"
+          },
+          "gte": {},
+          "gt": {},
+          "lte": {},
+          "lt": {},
+          "lat": {
+            "type": "number"
+          },
+          "lon": {
+            "type": "number"
+          },
+          "radius_km": {
+            "type": "number"
+          },
+          "min_lat": {
+            "type": "number"
+          },
+          "max_lat": {
+            "type": "number"
+          },
+          "min_lon": {
+            "type": "number"
+          },
+          "max_lon": {
+            "type": "number"
+          },
+          "must": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WireQuery"
+            }
+          },
+          "should": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WireQuery"
+            }
+          },
+          "filter": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WireQuery"
+            }
+          },
+          "must_not": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WireQuery"
+            }
+          },
+          "min_should_match": {
+            "type": "integer"
+          },
+          "min_should_match_percent": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "inner": {
+            "$ref": "#/components/schemas/WireQuery"
+          },
+          "queries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WireQuery"
+            }
+          },
+          "positive": {
+            "$ref": "#/components/schemas/WireQuery"
+          },
+          "negative": {
+            "$ref": "#/components/schemas/WireQuery"
+          },
+          "negative_boost": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "tie_breaker": {
+            "type": "number"
+          },
+          "score": {
+            "type": "number"
+          },
+          "modifier": {
+            "type": "string",
+            "enum": [
+              "field_value_factor",
+              "decay"
+            ]
+          },
+          "factor": {
+            "type": "number"
+          },
+          "origin": {
+            "type": "number"
+          },
+          "scale": {
+            "type": "number"
+          },
+          "doc": {
+            "type": "object"
+          },
+          "like_id": {
+            "type": "string"
+          },
+          "max_terms": {
+            "type": "integer"
+          },
+          "vector": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            }
+          },
+          "k": {
+            "type": "integer"
+          },
+          "metric": {
+            "type": "string"
+          },
+          "ef_search": {
+            "type": "integer"
+          },
+          "oversample": {
+            "type": "integer"
+          },
+          "exact": {
+            "type": "boolean"
+          },
+          "params": {
+            "type": "object",
+            "description": "Extension-type parameters only."
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "offset": {
+            "type": "integer"
+          },
+          "after_doc_id": {
+            "type": "integer"
+          },
+          "cursor": {
+            "type": "string"
+          },
+          "search_after": {
+            "type": "string"
+          },
+          "skip_total": {
+            "type": "boolean"
+          },
+          "with_docs": {
+            "type": "boolean"
+          },
+          "verbose": {
+            "type": "boolean"
+          },
+          "profile": {
+            "type": "boolean"
+          },
+          "explain": {
+            "type": "boolean"
+          },
+          "timeout_ms": {
+            "type": "integer"
+          },
+          "projection": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "sort": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "field": {
+                  "type": "string"
+                },
+                "desc": {
+                  "type": "boolean"
+                },
+                "missing": {
+                  "type": "string"
+                },
+                "mode": {
+                  "type": "string"
+                },
+                "lat": {
+                  "type": "number"
+                },
+                "lon": {
+                  "type": "number"
+                }
+              }
+            }
+          },
+          "facets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "facet_options": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object"
+            }
+          },
+          "aggregations": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "field": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "terms",
+                    "range",
+                    "histogram",
+                    "date_histogram",
+                    "stats",
+                    "cardinality"
+                  ]
+                },
+                "size": {
+                  "type": "integer"
+                },
+                "min_doc_count": {
+                  "type": "integer"
+                },
+                "order": {
+                  "type": "string"
+                },
+                "interval": {
+                  "type": "number"
+                },
+                "ranges": {
+                  "type": "array",
+                  "items": {
+                    "type": "object"
+                  }
+                }
+              }
+            }
+          },
+          "highlight": {
+            "type": "object",
+            "properties": {
+              "fields": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "fragment_size": {
+                "type": "integer"
+              },
+              "max_fragments": {
+                "type": "integer"
+              }
+            }
+          },
+          "collapse_field": {
+            "type": "string"
+          },
+          "rescore": {
+            "$ref": "#/components/schemas/WireQuery"
+          },
+          "rescore_window": {
+            "type": "integer"
+          },
+          "post_filter": {
+            "$ref": "#/components/schemas/WireQuery"
+          }
+        }
+      },
+      "SearchResponse": {
+        "type": "object",
+        "properties": {
+          "total": {
+            "type": "integer"
+          },
+          "hits": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "doc_id": {
+                  "type": "integer"
+                },
+                "score": {
+                  "type": "number"
+                },
+                "doc": {
+                  "type": "object"
+                },
+                "explanation": {
+                  "type": "string"
+                },
+                "highlights": {
+                  "type": "array",
+                  "items": {
+                    "type": "object"
+                  }
+                }
+              }
+            }
+          },
+          "facets": {
+            "type": "object"
+          },
+          "aggregations": {
+            "type": "object"
+          },
+          "next_cursor": {
+            "type": "string"
+          },
+          "next_search_after": {
+            "type": "string"
+          },
+          "collapsed_total": {
+            "type": "integer"
+          },
+          "latency_ns": {
+            "type": "integer"
+          }
+        }
+      },
+      "Error": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "request_id": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "paths": {
+    "/healthz": {
+      "get": {
+        "summary": "Liveness (unauthenticated)",
+        "responses": {
+          "200": {
+            "description": "ok"
+          }
+        }
+      }
+    },
+    "/readyz": {
+      "get": {
+        "summary": "Readiness: indexes loaded (unauthenticated)",
+        "responses": {
+          "200": {
+            "description": "ready"
+          },
+          "503": {
+            "description": "loading"
+          }
+        }
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "summary": "OpenAPI spec",
+        "responses": {
+          "200": {
+            "description": "spec"
+          }
+        }
+      }
+    },
+    "/v1/health": {
+      "get": {
+        "summary": "Detailed health",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "search:read",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "400"
+          },
+          "401": {
+            "description": "401"
+          },
+          "403": {
+            "description": "403"
+          }
+        }
+      }
+    },
+    "/v1/metrics": {
+      "get": {
+        "summary": "Prometheus metrics",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "search:read",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "400"
+          },
+          "401": {
+            "description": "401"
+          },
+          "403": {
+            "description": "403"
+          }
+        }
+      }
+    },
+    "/v1/indexes": {
+      "get": {
+        "summary": "List indexes",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "search:read",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "400"
+          },
+          "401": {
+            "description": "401"
+          },
+          "403": {
+            "description": "403"
+          }
+        }
+      },
+      "post": {
+        "summary": "Create index (201; 409 if exists unless replace)",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "index:admin",
+        "responses": {
+          "201": {
+            "description": "201"
+          },
+          "400": {
+            "description": "400"
+          },
+          "401": {
+            "description": "401"
+          },
+          "403": {
+            "description": "403"
+          },
+          "409": {
+            "description": "409"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete index by body/query id (legacy)",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "index:admin",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "404": {
+            "description": "404"
+          }
+        }
+      }
+    },
+    "/v1/indexes/{id}": {
+      "get": {
+        "summary": "Get index",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "search:read",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "404": {
+            "description": "404"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete index or alias",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "index:admin",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "404": {
+            "description": "404"
+          }
+        }
+      }
+    },
+    "/v1/indexes/{id}/search": {
+      "post": {
+        "summary": "Search: full WireQuery surface (match/multi_match/query_string/bool/phrase/fuzzy/wildcard/regexp/geo/constant_score/dis_max/boosting/function_score/more_like_this/vector/...), aggregations, highlight, explain, collapse, rescore, search_after, post_filter",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "search:read",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "400"
+          },
+          "401": {
+            "description": "401"
+          },
+          "403": {
+            "description": "403"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WireQuery"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/indexes/{id}/count": {
+      "post": {
+        "summary": "Count matches for a WireQuery",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "search:read",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "400"
+          },
+          "401": {
+            "description": "401"
+          },
+          "403": {
+            "description": "403"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WireQuery"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/indexes/{id}/lookup": {
+      "get": {
+        "summary": "Lookup by query params",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "search:read",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "400"
+          },
+          "401": {
+            "description": "401"
+          },
+          "403": {
+            "description": "403"
+          }
+        }
+      }
+    },
+    "/v1/indexes/{id}/analyze": {
+      "post": {
+        "summary": "Analyze text",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "search:read",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "400"
+          },
+          "401": {
+            "description": "401"
+          },
+          "403": {
+            "description": "403"
+          }
+        }
+      }
+    },
+    "/v1/indexes/{id}/suggest": {
+      "post": {
+        "summary": "Suggest/autocomplete dictionary terms {field,text,limit}",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "search:read",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "400"
+          },
+          "401": {
+            "description": "401"
+          },
+          "403": {
+            "description": "403"
+          }
+        }
+      }
+    },
+    "/v1/indexes/{id}/export": {
+      "get": {
+        "summary": "Export NDJSON stream",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "search:read",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "400"
+          },
+          "401": {
+            "description": "401"
+          },
+          "403": {
+            "description": "403"
+          }
+        }
+      }
+    },
+    "/v1/indexes/{id}/docs/{docid}": {
+      "get": {
+        "summary": "Get document",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "search:read",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "404": {
+            "description": "404"
+          }
+        }
+      },
+      "put": {
+        "summary": "Upsert document (Idempotency-Key supported)",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "docs:write",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "400"
+          },
+          "401": {
+            "description": "401"
+          },
+          "403": {
+            "description": "403"
+          }
+        }
+      },
+      "patch": {
+        "summary": "Partial update",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "docs:write",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "404": {
+            "description": "404"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete document",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "docs:write",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "404": {
+            "description": "404"
+          }
+        }
+      }
+    },
+    "/v1/indexes/{id}/bulk": {
+      "post": {
+        "summary": "Bulk NDJSON ingest (Idempotency-Key supported)",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "docs:write",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "400"
+          },
+          "401": {
+            "description": "401"
+          },
+          "403": {
+            "description": "403"
+          }
+        }
+      }
+    },
+    "/v1/indexes/{id}/delete-by-query": {
+      "post": {
+        "summary": "Delete documents matching a WireQuery",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "docs:write",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "400"
+          },
+          "401": {
+            "description": "401"
+          },
+          "403": {
+            "description": "403"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WireQuery"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/msearch": {
+      "post": {
+        "summary": "Multi-search",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "search:read",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "400"
+          },
+          "401": {
+            "description": "401"
+          },
+          "403": {
+            "description": "403"
+          }
+        }
+      }
+    },
+    "/v1/aliases": {
+      "get": {
+        "summary": "List aliases",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "search:read",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "400"
+          },
+          "401": {
+            "description": "401"
+          },
+          "403": {
+            "description": "403"
+          }
+        }
+      }
+    },
+    "/v1/aliases/{alias}": {
+      "put": {
+        "summary": "Create/swap alias",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "index:admin",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "400"
+          },
+          "401": {
+            "description": "401"
+          },
+          "403": {
+            "description": "403"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete alias",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "index:admin",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "404": {
+            "description": "404"
+          }
+        }
+      }
+    },
+    "/v1/indexes/{id}/close": {
+      "post": {
+        "summary": "Close index",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "index:admin",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "400"
+          },
+          "401": {
+            "description": "401"
+          },
+          "403": {
+            "description": "403"
+          }
+        }
+      }
+    },
+    "/v1/indexes/{id}/open": {
+      "post": {
+        "summary": "Open index",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "index:admin",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "400"
+          },
+          "401": {
+            "description": "401"
+          },
+          "403": {
+            "description": "403"
+          }
+        }
+      }
+    },
+    "/v1/indexes/{id}/reindex": {
+      "post": {
+        "summary": "Clone/reindex into target",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "index:admin",
+        "responses": {
+          "201": {
+            "description": "201"
+          },
+          "404": {
+            "description": "404"
+          },
+          "409": {
+            "description": "409"
+          }
+        }
+      }
+    },
+    "/v1/indexes/{id}/snapshot": {
+      "post": {
+        "summary": "Snapshot under data dir",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "index:admin",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "400"
+          },
+          "401": {
+            "description": "401"
+          },
+          "403": {
+            "description": "403"
+          }
+        }
+      }
+    },
+    "/v1/indexes/{id}/freeze": {
+      "post": {
+        "summary": "Freeze",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "index:admin",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "400"
+          },
+          "401": {
+            "description": "401"
+          },
+          "403": {
+            "description": "403"
+          }
+        }
+      }
+    },
+    "/v1/indexes/{id}/persist": {
+      "post": {
+        "summary": "Persist generation",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "index:admin",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "400"
+          },
+          "401": {
+            "description": "401"
+          },
+          "403": {
+            "description": "403"
+          }
+        }
+      }
+    },
+    "/v1/indexes/{id}/compact": {
+      "post": {
+        "summary": "Compact",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "index:admin",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "400"
+          },
+          "401": {
+            "description": "401"
+          },
+          "403": {
+            "description": "403"
+          }
+        }
+      }
+    },
+    "/v1/indexes/{id}/repair": {
+      "post": {
+        "summary": "Repair",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "index:admin",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "400"
+          },
+          "401": {
+            "description": "401"
+          },
+          "403": {
+            "description": "403"
+          }
+        }
+      }
+    },
+    "/v1/indexes/{id}/validate": {
+      "get": {
+        "summary": "Validate",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "search:read",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "400"
+          },
+          "401": {
+            "description": "401"
+          },
+          "403": {
+            "description": "403"
+          }
+        }
+      },
+      "post": {
+        "summary": "Validate",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "search:read",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "400"
+          },
+          "401": {
+            "description": "401"
+          },
+          "403": {
+            "description": "403"
+          }
+        }
+      }
+    },
+    "/v1/indexes/{id}/generations": {
+      "get": {
+        "summary": "List generations",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "search:read",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "400"
+          },
+          "401": {
+            "description": "401"
+          },
+          "403": {
+            "description": "403"
+          }
+        }
+      }
+    },
+    "/v1/indexes/{id}/stats": {
+      "get": {
+        "summary": "Index stats",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "search:read",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "400"
+          },
+          "401": {
+            "description": "401"
+          },
+          "403": {
+            "description": "403"
+          }
+        }
+      }
+    },
+    "/v1/indexes/{id}/schema": {
+      "get": {
+        "summary": "Index schema",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "search:read",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "400"
+          },
+          "401": {
+            "description": "401"
+          },
+          "403": {
+            "description": "403"
+          }
+        }
+      }
+    },
+    "/v1/indexes/{id}/reload": {
+      "post": {
+        "summary": "Reload from registered source",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "datasource:admin",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "400"
+          },
+          "401": {
+            "description": "401"
+          },
+          "403": {
+            "description": "403"
+          }
+        }
+      }
+    },
+    "/v1/indexes/{id}/reload-async": {
+      "post": {
+        "summary": "Async reload (202 + task_id)",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "datasource:admin",
+        "responses": {
+          "202": {
+            "description": "202"
+          }
+        }
+      }
+    },
+    "/v1/indexes/{id}/reload-sql": {
+      "post": {
+        "summary": "Reload from SQL query (SELECT only)",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "datasource:admin",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "400"
+          },
+          "403": {
+            "description": "403"
+          },
+          "502": {
+            "description": "502"
+          }
+        }
+      }
+    },
+    "/v1/indexes/{id}/reload-table": {
+      "post": {
+        "summary": "Reload from SQL table",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "datasource:admin",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "400"
+          },
+          "403": {
+            "description": "403"
+          },
+          "502": {
+            "description": "502"
+          }
+        }
+      }
+    },
+    "/v1/indexes/{id}/reload-file": {
+      "post": {
+        "summary": "Reload from uploaded file",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "datasource:admin",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "400"
+          },
+          "401": {
+            "description": "401"
+          },
+          "403": {
+            "description": "403"
+          }
+        }
+      }
+    },
+    "/v1/indexes/{id}/rebuild": {
+      "post": {
+        "summary": "Rebuild partitioned index (202 + task_id)",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "datasource:admin",
+        "responses": {
+          "202": {
+            "description": "202"
+          },
+          "409": {
+            "description": "409"
+          }
+        }
+      }
+    },
+    "/v1/infer-columns": {
+      "post": {
+        "summary": "Infer SQL columns (DSN endpoint)",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "datasource:admin",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "403": {
+            "description": "403"
+          },
+          "502": {
+            "description": "502"
+          }
+        }
+      }
+    },
+    "/v1/auto-index": {
+      "post": {
+        "summary": "Auto-create index from SQL source",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "datasource:admin",
+        "responses": {
+          "201": {
+            "description": "201"
+          },
+          "403": {
+            "description": "403"
+          },
+          "502": {
+            "description": "502"
+          }
+        }
+      }
+    },
+    "/v1/tasks": {
+      "get": {
+        "summary": "List tasks",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "search:read",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "400"
+          },
+          "401": {
+            "description": "401"
+          },
+          "403": {
+            "description": "403"
+          }
+        }
+      }
+    },
+    "/v1/tasks/{task}": {
+      "get": {
+        "summary": "Get task",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "search:read",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "404": {
+            "description": "404"
+          }
+        }
+      }
+    },
+    "/v1/tasks/{task}/cancel": {
+      "post": {
+        "summary": "Cancel task",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "index:admin",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "404": {
+            "description": "404"
+          }
+        }
+      }
+    },
+    "/v1/plan": {
+      "get": {
+        "summary": "Capacity plan",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "index:admin",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "400"
+          },
+          "401": {
+            "description": "401"
+          },
+          "403": {
+            "description": "403"
+          }
+        }
+      }
+    },
+    "/v1/audit": {
+      "get": {
+        "summary": "Admin/API audit log",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "index:admin",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "400"
+          },
+          "401": {
+            "description": "401"
+          },
+          "403": {
+            "description": "403"
+          }
+        }
+      }
+    },
+    "/auth/setup": {
+      "post": {
+        "summary": "First-run admin setup (setup_token required)",
+        "responses": {
+          "200": {
+            "description": "session"
+          },
+          "403": {
+            "description": "bad setup token"
+          }
+        }
+      }
+    },
+    "/auth/login": {
+      "post": {
+        "summary": "Admin login",
+        "responses": {
+          "200": {
+            "description": "session"
+          },
+          "401": {
+            "description": "invalid"
+          },
+          "429": {
+            "description": "backoff"
+          }
+        }
+      }
+    },
+    "/auth/logout": {
+      "post": {
+        "summary": "Logout",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "admin session",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "400"
+          },
+          "401": {
+            "description": "401"
+          },
+          "403": {
+            "description": "403"
+          }
+        }
+      }
+    },
+    "/auth/password": {
+      "post": {
+        "summary": "Change admin password",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "admin session",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "400"
+          },
+          "401": {
+            "description": "401"
+          },
+          "403": {
+            "description": "403"
+          }
+        }
+      }
+    },
+    "/auth/session": {
+      "get": {
+        "summary": "Session status",
+        "responses": {
+          "200": {
+            "description": "status"
+          }
+        }
+      }
+    },
+    "/v1/indexes/{id}/percolator/queries/{qid}": {
+      "put": {
+        "summary": "Register/replace a percolator query (process-local)",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "docs:write",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "bad request (unknown type/field/option)"
+          },
+          "401": {
+            "description": "unauthorized"
+          },
+          "403": {
+            "description": "forbidden (scope/index)"
+          },
+          "404": {
+            "description": "not found"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "$ref": "#/components/schemas/WireQuery"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete a percolator query",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "docs:write",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "bad request (unknown type/field/option)"
+          },
+          "401": {
+            "description": "unauthorized"
+          },
+          "403": {
+            "description": "forbidden (scope/index)"
+          },
+          "404": {
+            "description": "not found"
+          }
+        }
+      }
+    },
+    "/v1/indexes/{id}/percolator/queries": {
+      "get": {
+        "summary": "List registered percolator queries",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "search:read",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "bad request (unknown type/field/option)"
+          },
+          "401": {
+            "description": "unauthorized"
+          },
+          "403": {
+            "description": "forbidden (scope/index)"
+          },
+          "404": {
+            "description": "not found"
+          }
+        }
+      }
+    },
+    "/v1/indexes/{id}/percolator/match": {
+      "post": {
+        "summary": "Match a document against registered percolator queries",
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-required-scope": "search:read",
+        "responses": {
+          "200": {
+            "description": "200"
+          },
+          "400": {
+            "description": "bad request (unknown type/field/option)"
+          },
+          "401": {
+            "description": "unauthorized"
+          },
+          "403": {
+            "description": "forbidden (scope/index)"
+          },
+          "404": {
+            "description": "not found"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "doc": {
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "doc"
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

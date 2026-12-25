@@ -1,7 +1,8 @@
-package pkg
+package lookupx
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -41,11 +42,19 @@ type PersistentManifest struct {
 	Frozen     bool              `json:"frozen"`
 	Format     string            `json:"format"`
 	Summary    *PartitionSummary `json:"summary,omitempty"`
+	// Storage-hardening metadata (absent in legacy manifests).
+	FormatVersion int               `json:"format_version,omitempty"`
+	SchemaHash    string            `json:"schema_hash,omitempty"`
+	WALSeq        uint64            `json:"wal_seq,omitempty"`
+	Files         map[string]string `json:"files,omitempty"` // name -> sha256 (payload, preview, ...)
 }
 
 func (s FileSegmentStore) dir(indexID string) string {
+	// Legacy helper kept for callers that only need the path; Save/Load use
+	// storeIndexDir which validates + containment-checks.
 	return filepath.Join(s.Root, cleanIndexID(indexID))
 }
+
 func (s FileSegmentStore) SaveIndex(ctx context.Context, indexID string, ix *Index) (PersistentManifest, error) {
 	if s.Root == "" {
 		return PersistentManifest{}, errors.New("store root required")
@@ -53,133 +62,210 @@ func (s FileSegmentStore) SaveIndex(ctx context.Context, indexID string, ix *Ind
 	if ix == nil {
 		return PersistentManifest{}, errors.New("nil index")
 	}
-	base := s.dir(indexID)
-	if err := os.MkdirAll(base, 0755); err != nil {
-		return PersistentManifest{}, err
-	}
-	gen := uint64(time.Now().UnixNano())
-	genDir := filepath.Join(base, fmt.Sprintf("generation-%020d", gen))
-	if err := os.MkdirAll(genDir, 0755); err != nil {
-		return PersistentManifest{}, err
-	}
-	dataPath := filepath.Join(genDir, "index.gob")
-	f, err := os.Create(dataPath + ".tmp")
-	if err != nil {
-		return PersistentManifest{}, err
-	}
-	digest := sha256.New()
-	ix.mu.RLock()
-	docs := ix.countLiveLocked(ix.live)
-	err = ix.encodePersistentLocked(io.MultiWriter(f, digest))
-	ix.mu.RUnlock()
-	if err == nil {
-		err = f.Sync()
-		if err == nil {
-			err = f.Close()
-		} else {
-			_ = f.Close()
-		}
-	} else {
-		_ = f.Close()
-	}
-	if err != nil {
-		return PersistentManifest{}, err
-	}
-	if err = os.Rename(dataPath+".tmp", dataPath); err != nil {
-		return PersistentManifest{}, err
-	}
-	man := PersistentManifest{Checksum: hex.EncodeToString(digest.Sum(nil)), IndexID: cleanIndexID(indexID), Generation: gen, CreatedAt: time.Now().UTC(), Docs: uint64(docs), Path: genDir, Frozen: ix.IsFrozen(), Format: "lookupx-gob-segment-v3-gzip-no-ext-map"}
-	mb, err := json.MarshalIndent(man, "", "  ")
-	if err != nil {
-		return PersistentManifest{}, err
-	}
-	if err = writeSyncedFile(filepath.Join(genDir, "manifest.json"), mb, 0644); err != nil {
-		return PersistentManifest{}, err
-	}
-	if err = syncDir(genDir); err != nil {
-		return PersistentManifest{}, err
-	}
-	if err = syncDir(base); err != nil {
-		return PersistentManifest{}, err
-	}
 	if err := ctx.Err(); err != nil {
 		return PersistentManifest{}, err
 	}
-	if err := verifyPayload(man); err != nil {
+	base, err := storeIndexDir(s.Root, indexID)
+	if err != nil {
 		return PersistentManifest{}, err
+	}
+	if err := mkdirAllPrivate(base); err != nil {
+		return PersistentManifest{}, err
+	}
+	unlock := lockSave(base)
+	defer unlock()
+	dirLock, err := LockDataDir(base)
+	if err != nil {
+		return PersistentManifest{}, err
+	}
+	defer dirLock.Close()
+	gen, genDir, err := createGenerationDir(base)
+	if err != nil {
+		return PersistentManifest{}, err
+	}
+	cleanup := func(err error) (PersistentManifest, error) {
+		_ = safeRemoveAllContained(base, genDir) // no orphan generations
+		return PersistentManifest{}, err
+	}
+	dataPath := filepath.Join(genDir, "index.gob") // filename kept; content is codec v1
+	f, err := os.CreateTemp(genDir, ".index-*.tmp")
+	if err != nil {
+		return cleanup(err)
+	}
+	tmpPath := f.Name()
+	_ = f.Chmod(0o600)
+	digest := sha256.New()
+	ix.mu.RLock()
+	docs := ix.countLiveLocked(ix.live)
+	walSeq := ix.walSeq
+	schemaHash := SchemaHash(ix.cfg.Schema)
+	err = ix.writePersistentViewLocked(func(d *persistentDump) error {
+		return encodePersistentCodec(io.MultiWriter(f, digest), d)
+	})
+	ix.mu.RUnlock()
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(tmpPath)
+		return cleanup(err)
+	}
+	if err = renameReplace(tmpPath, dataPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return cleanup(err)
+	}
+	man := PersistentManifest{Checksum: hex.EncodeToString(digest.Sum(nil)), IndexID: cleanIndexID(indexID), Generation: gen, CreatedAt: time.Now().UTC(), Docs: uint64(docs), Path: genDir, Frozen: ix.IsFrozen(), Format: FormatCodecV1, FormatVersion: 1, SchemaHash: schemaHash, WALSeq: walSeq, Files: map[string]string{"index.gob": hex.EncodeToString(digest.Sum(nil))}}
+	mb, err := json.MarshalIndent(man, "", "  ")
+	if err != nil {
+		return cleanup(err)
+	}
+	if err = writeSyncedFile(filepath.Join(genDir, "manifest.json"), mb, 0o600); err != nil {
+		return cleanup(err)
+	}
+	if err = syncDir(genDir); err != nil {
+		return cleanup(err)
+	}
+	if err = syncDir(base); err != nil {
+		return cleanup(err)
+	}
+	if err := ctx.Err(); err != nil {
+		return cleanup(err)
 	}
 	if err = replaceCurrentPointer(base, filepath.Base(genDir)); err != nil {
+		return cleanup(err)
+	}
+	if err := syncDir(base); err != nil {
+		return man, err
+	}
+	ix.MarkSnapshotSeq(walSeq)
+	return man, nil
+}
+
+func loadManifestFile(genDir string) (PersistentManifest, error) {
+	mb, err := readFileBounded(filepath.Join(genDir, "manifest.json"), 16<<20)
+	if err != nil {
 		return PersistentManifest{}, err
 	}
-	return man, syncDir(base)
-}
-func (s FileSegmentStore) LoadIndex(ctx context.Context, indexID string, cfg Config) (*Index, PersistentManifest, error) {
-	base := s.dir(indexID)
-	cur, err := os.ReadFile(filepath.Join(base, "CURRENT"))
-	if err != nil {
-		return nil, PersistentManifest{}, err
-	}
-	genDir := filepath.Join(base, strings.TrimSpace(string(cur)))
-	mb, err := os.ReadFile(filepath.Join(genDir, "manifest.json"))
-	if err != nil {
-		return nil, PersistentManifest{}, err
-	}
 	var man PersistentManifest
-	if err = json.Unmarshal(mb, &man); err != nil {
+	if err := json.Unmarshal(mb, &man); err != nil {
+		return man, fmt.Errorf("%w: manifest decode: %v", ErrCorrupt, err)
+	}
+	man.Path = genDir // derived; never trust the stored path
+	return man, nil
+}
+
+func readFileBounded(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%w: %s exceeds %d bytes", ErrTooLarge, path, maxBytes)
+	}
+	return data, nil
+}
+
+// currentGenerationDir resolves CURRENT with validation + containment.
+func currentGenerationDir(base string) (string, error) {
+	cur, err := readFileBounded(filepath.Join(base, "CURRENT"), 4096)
+	if err != nil {
+		return "", err
+	}
+	genName := strings.TrimSpace(string(cur))
+	if err := validateGenerationName(genName); err != nil {
+		return "", err
+	}
+	return containedJoin(base, genName)
+}
+
+func (s FileSegmentStore) LoadIndex(ctx context.Context, indexID string, cfg Config) (*Index, PersistentManifest, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, PersistentManifest{}, err
+	}
+	base, err := storeIndexDir(s.Root, indexID)
+	if err != nil {
+		return nil, PersistentManifest{}, err
+	}
+	genDir, err := currentGenerationDir(base)
+	if err != nil {
+		return nil, PersistentManifest{}, err
+	}
+	man, err := loadManifestFile(genDir)
+	if err != nil {
 		return nil, man, err
 	}
-	man.Path = genDir
+	if man.IndexID != "" && man.IndexID != cleanIndexID(indexID) {
+		return nil, man, fmt.Errorf("%w: manifest index %q != requested %q", ErrCorrupt, man.IndexID, cleanIndexID(indexID))
+	}
 	if err := verifyPayload(man); err != nil {
 		return nil, man, err
 	}
-	f, err := os.Open(filepath.Join(genDir, "index.gob"))
+	data, err := readFileBounded(filepath.Join(genDir, payloadFileName(man.Format)), MaxSegmentFileBytes)
 	if err != nil {
 		return nil, man, err
 	}
-	defer f.Close()
 	var dump persistentDump
-	if err = decodePersistent(f, &dump); err != nil {
+	if err = decodePersistent(bytes.NewReader(data), &dump); err != nil {
 		return nil, man, err
 	}
 	if cfg.Schema.Fields != nil {
 		dump.Config.Schema = cfg.Schema
 	}
+	dump.Config.InitialCapacity = 0
 	ix, err := New(dump.Config)
 	if err != nil {
 		return nil, man, err
 	}
-	if err = ix.restorePersistentDump(&dump); err != nil {
+	if err = restoreValidatedDump(ix, &dump); err != nil {
 		_ = ix.Close()
 		return nil, man, err
 	}
+	if man.WALSeq > 0 {
+		ix.mu.Lock()
+		if man.WALSeq > ix.walSeq {
+			ix.walSeq = man.WALSeq
+		}
+		ix.mu.Unlock()
+		ix.MarkSnapshotSeq(man.WALSeq)
+	}
 	return ix, man, nil
 }
-func (s FileSegmentStore) ListGenerations(ctx context.Context, indexID string) ([]PersistentManifest, error) {
-	base := s.dir(indexID)
+
+func listGenerationsIn(base string) ([]PersistentManifest, error) {
 	ents, err := os.ReadDir(base)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			// A never-persisted index has no generation directory yet; that is
-			// not a fault, just zero generations (e.g. an in-memory-only index
-			// being compacted for its vector ANN graph via /compact).
 			return []PersistentManifest{}, nil
 		}
 		return nil, err
 	}
 	out := []PersistentManifest{}
 	for _, e := range ents {
-		if !e.IsDir() || !strings.HasPrefix(e.Name(), "generation-") {
+		if !e.IsDir() || validateGenerationName(e.Name()) != nil {
 			continue
 		}
-		b, err := os.ReadFile(filepath.Join(base, e.Name(), "manifest.json"))
+		man, err := loadManifestFile(filepath.Join(base, e.Name()))
 		if err == nil {
-			var m PersistentManifest
-			if json.Unmarshal(b, &m) == nil {
-				out = append(out, m)
-			}
+			out = append(out, man)
 		}
 	}
 	return out, nil
+}
+
+func (s FileSegmentStore) ListGenerations(ctx context.Context, indexID string) ([]PersistentManifest, error) {
+	base, err := storeIndexDir(s.Root, indexID)
+	if err != nil {
+		return nil, err
+	}
+	return listGenerationsIn(base)
 }
 
 func (ix *Index) SavePersistent(ctx context.Context, store PersistentStore, indexID string) (PersistentManifest, error) {
@@ -187,6 +273,24 @@ func (ix *Index) SavePersistent(ctx context.Context, store PersistentStore, inde
 }
 func OpenPersistent(ctx context.Context, store PersistentStore, indexID string, cfg Config) (*Index, PersistentManifest, error) {
 	return store.LoadIndex(ctx, indexID, cfg)
+}
+
+func init() {
+	// Document values are `any`; register the concrete types documents
+	// legitimately carry so gob persistence of multi-value/nested docs works.
+	gob.Register([]any{})
+	gob.Register(map[string]any{})
+	gob.Register(Document{})
+	gob.Register([]string{})
+	gob.Register([]float64{})
+	gob.Register([]int64{})
+	gob.Register([]int{})
+	gob.Register("")
+	gob.Register(float64(0))
+	gob.Register(bool(false))
+	gob.Register(int64(0))
+	gob.Register(int(0))
+	gob.Register(uint64(0))
 }
 
 type persistentDump struct {
@@ -209,6 +313,13 @@ type persistentDump struct {
 	Vectors       map[string]map[DocID][]float64
 	Composite     *compositeDump
 	Frozen        bool
+	// Geo points, multi-value columns and compound indexes (added
+	// 2026-12-25; older dumps decode with these nil).
+	Geo            map[string]map[DocID][2]float64
+	MultiStrings   map[string]map[DocID][]string
+	MultiNums      map[string]map[DocID][]float64
+	Compounds      map[string][]string
+	CompoundFields map[string]fieldDump
 }
 type fieldDump struct {
 	Terms        map[string][]uint64
@@ -238,6 +349,52 @@ type compositeDump struct {
 	Postings  map[TupleKey][]uint64
 	Sparse    map[TupleKey][]DocID
 	Singles   map[TupleKey]DocID
+}
+
+// fillDumpExtrasLocked copies geo/multi-value/compound state into the dump.
+// Callers hold at least ix.mu.RLock.
+func (ix *Index) fillDumpExtrasLocked(d *persistentDump) {
+	if len(ix.geo) > 0 {
+		d.Geo = make(map[string]map[DocID][2]float64, len(ix.geo))
+		for name, m := range ix.geo {
+			cm := make(map[DocID][2]float64, len(m))
+			for id, pt := range m {
+				cm[id] = [2]float64{pt.lat, pt.lon}
+			}
+			d.Geo[name] = cm
+		}
+	}
+	if len(ix.multiStrings) > 0 {
+		d.MultiStrings = make(map[string]map[DocID][]string, len(ix.multiStrings))
+		for name, m := range ix.multiStrings {
+			cm := make(map[DocID][]string, len(m))
+			for id, vals := range m {
+				cm[id] = append([]string(nil), vals...)
+			}
+			d.MultiStrings[name] = cm
+		}
+	}
+	if len(ix.multiNums) > 0 {
+		d.MultiNums = make(map[string]map[DocID][]float64, len(ix.multiNums))
+		for name, m := range ix.multiNums {
+			cm := make(map[DocID][]float64, len(m))
+			for id, vals := range m {
+				cm[id] = append([]float64(nil), vals...)
+			}
+			d.MultiNums[name] = cm
+		}
+	}
+	if len(ix.compounds) > 0 {
+		d.Compounds = make(map[string][]string, len(ix.compounds))
+		for k, v := range ix.compounds {
+			d.Compounds[k] = append([]string(nil), v...)
+		}
+		d.CompoundFields = make(map[string]fieldDump, len(ix.compoundIndexes))
+		for name, fi := range ix.compoundIndexes {
+			terms, ts := copyBitmapMap(fi.terms)
+			d.CompoundFields[name] = fieldDump{Terms: terms, TermsSparse: ts, TermOne: copyMapStringDoc(fi.termOne), Exists: fi.exists.Words(ix.nextDocID)}
+		}
+	}
 }
 
 func (ix *Index) persistentDump() (*persistentDump, error) {
@@ -301,6 +458,7 @@ func (ix *Index) persistentDumpLocked() (*persistentDump, error) {
 		}
 		d.Vectors[k] = m
 	}
+	ix.fillDumpExtrasLocked(d)
 	ex := extras(ix)
 	ex.mu.RLock()
 	d.Frozen = ex.frozen
@@ -372,6 +530,7 @@ func (ix *Index) writePersistentViewLocked(write func(*persistentDump) error) er
 			d.StringColumns[name] = col
 		}
 	}
+	ix.fillDumpExtrasLocked(d)
 	ex := extras(ix)
 	ex.mu.RLock()
 	d.Frozen = ex.frozen
@@ -382,10 +541,26 @@ func (ix *Index) writePersistentViewLocked(write func(*persistentDump) error) er
 	return write(d)
 }
 
-// decodePersistent accepts both the original raw gob generation and the
-// compressed streaming format so existing indexes remain readable.
+// decodePersistent accepts codec v1 (LXSC envelope), the legacy gob/gzip
+// generation and raw gob, so existing indexes remain readable. Input is
+// size-bounded; gzip inflation is capped (decompression-bomb guard).
 func decodePersistent(r io.Reader, dst *persistentDump) error {
-	br := bufio.NewReader(r)
+	data, err := io.ReadAll(io.LimitReader(r, MaxSegmentFileBytes+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(data)) > MaxSegmentFileBytes {
+		return fmt.Errorf("%w: segment exceeds %d bytes", ErrTooLarge, MaxSegmentFileBytes)
+	}
+	if len(data) >= 4 && string(data[:4]) == codecMagic {
+		dump, err := decodePersistentCodec(data)
+		if err != nil {
+			return err
+		}
+		*dst = *dump
+		return nil
+	}
+	br := bufio.NewReader(bytes.NewReader(data))
 	magic, err := br.Peek(2)
 	if err != nil && err != io.EOF {
 		return err
@@ -393,12 +568,26 @@ func decodePersistent(r io.Reader, dst *persistentDump) error {
 	if len(magic) == 2 && magic[0] == 0x1f && magic[1] == 0x8b {
 		zr, err := gzip.NewReader(br)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: gzip: %v", ErrCorrupt, err)
 		}
 		defer zr.Close()
-		return gob.NewDecoder(zr).Decode(dst)
+		limited := io.LimitReader(zr, MaxInflatedSegmentBytes+1)
+		raw, err := io.ReadAll(limited)
+		if err != nil {
+			return fmt.Errorf("%w: inflate: %v", ErrCorrupt, err)
+		}
+		if int64(len(raw)) > MaxInflatedSegmentBytes {
+			return fmt.Errorf("%w: inflated segment exceeds %d bytes", ErrTooLarge, MaxInflatedSegmentBytes)
+		}
+		if err := gob.NewDecoder(bytes.NewReader(raw)).Decode(dst); err != nil {
+			return fmt.Errorf("%w: gob decode: %v", ErrCorrupt, err)
+		}
+		return nil
 	}
-	return gob.NewDecoder(br).Decode(dst)
+	if err := gob.NewDecoder(br).Decode(dst); err != nil {
+		return fmt.Errorf("%w: gob decode: %v", ErrCorrupt, err)
+	}
+	return nil
 }
 
 func bitmapMapView(src map[string]*Bitmap) (map[string][]uint64, map[string][]DocID) {
@@ -418,6 +607,37 @@ func bitmapMapView(src map[string]*Bitmap) (map[string][]uint64, map[string][]Do
 }
 
 func (ix *Index) restorePersistentDump(d *persistentDump) error {
+	if d == nil {
+		return fmt.Errorf("%w: nil dump", ErrCorrupt)
+	}
+	// Mapped serving compacts DocToExt into mappedIDs (len 0 here).
+	if d.NextDocID == 0 || len(d.DocToExt) > 0 && uint64(len(d.DocToExt)) != uint64(d.NextDocID) {
+		return fmt.Errorf("%w: invalid document column (nextDocID=%d docToExt=%d)", ErrCorrupt, d.NextDocID, len(d.DocToExt))
+	}
+	if d.Fields == nil {
+		d.Fields = map[string]fieldDump{}
+	}
+	if d.NumericDense == nil {
+		d.NumericDense = map[string][]float64{}
+	}
+	if d.NumericExists == nil {
+		d.NumericExists = map[string][]uint64{}
+	}
+	if d.Strings == nil {
+		d.Strings = map[string]map[DocID]string{}
+	}
+	if d.StringColumns == nil {
+		d.StringColumns = map[string][]string{}
+	}
+	if d.IP4 == nil {
+		d.IP4 = map[string]map[DocID]uint32{}
+	}
+	if d.Vectors == nil {
+		d.Vectors = map[string]map[DocID][]float64{}
+	}
+	if d.Expires == nil {
+		d.Expires = map[DocID]int64{}
+	}
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	ix.nextDocID = d.NextDocID
@@ -430,6 +650,12 @@ func (ix *Index) restorePersistentDump(d *persistentDump) error {
 	}
 	ix.deleted = &Bitmap{words: d.Deleted}
 	ix.live = &Bitmap{words: d.Live}
+	if ix.deleted.words == nil && ix.deleted.sparse == nil {
+		ix.deleted = NewBitmap()
+	}
+	if ix.live.words == nil && ix.live.sparse == nil {
+		ix.live = NewBitmap()
+	}
 	ix.expires = d.Expires
 	ix.hasTTL = d.HasTTL
 	ix.hasDeletes = d.HasDeletes
@@ -559,6 +785,36 @@ func (ix *Index) restorePersistentDump(d *persistentDump) error {
 			}
 		}
 		ix.anns[k] = ann
+	}
+	if d.Geo != nil {
+		ix.geo = make(map[string]map[DocID]geoPoint, len(d.Geo))
+		for name, m := range d.Geo {
+			cm := make(map[DocID]geoPoint, len(m))
+			for id, pt := range m {
+				cm[id] = geoPoint{lat: pt[0], lon: pt[1]}
+			}
+			ix.geo[name] = cm
+		}
+	}
+	if d.MultiStrings != nil {
+		ix.multiStrings = d.MultiStrings
+	}
+	if d.MultiNums != nil {
+		ix.multiNums = d.MultiNums
+	}
+	if d.Compounds != nil {
+		ix.compounds = d.Compounds
+		ix.compoundIndexes = make(map[string]*fieldIndex, len(d.CompoundFields))
+		for name, fd := range d.CompoundFields {
+			fi := newFieldIndex(0, FieldOptions{Kind: FieldKeyword, Lookup: true})
+			fi.terms = adoptBitmapMapSparse(fd.Terms, fd.TermsSparse)
+			fi.termOne = fd.TermOne
+			if fi.termOne == nil {
+				fi.termOne = map[string]DocID{}
+			}
+			fi.exists = &Bitmap{words: fd.Exists}
+			ix.compoundIndexes[name] = fi
+		}
 	}
 	ex := extras(ix)
 	ex.mu.Lock()

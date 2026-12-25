@@ -1,4 +1,4 @@
-package pkg
+package lookupx
 
 import (
 	"crypto/sha256"
@@ -199,15 +199,28 @@ func (s *PartitionSummary) term(field, value string, cfg Config) bool {
 	if alias := cfg.Schema.Fields[field].IndexAlias; alias != "" {
 		field = alias
 	}
-	term := normalizeSpecialString(field, value, cfg.Schema.Fields[field].Lowercase)
+	terms := analyzedTermsForField(cfg.Schema.Fields[field], value)
+	if len(terms) == 0 {
+		return false
+	}
 	if stats, ok := s.Frequencies[field]; ok && stats.Complete {
-		return stats.Counts[term] != 0
+		for _, term := range terms {
+			if stats.Counts[term] != 0 {
+				return true
+			}
+		}
+		return false
 	}
 	bits, ok := s.Fields[field]
 	if !ok {
 		return true
 	}
-	return bloomHas(bits, term)
+	for _, term := range terms {
+		if bloomHas(bits, term) {
+			return true
+		}
+	}
+	return false
 }
 func (s *PartitionSummary) match(q Query, cfg Config) bool {
 	switch x := q.(type) {
@@ -412,22 +425,23 @@ func (c *scoreCorpus) observeSummary(m PersistentManifest, schema string, cfg Co
 		fuzzy := q.Fuzzy && cfg.Schema.Fields[name].Fuzzy
 		seen := map[string]bool{}
 		for _, word := range q.Words {
-			t := normalizeSpecialString(name, word, cfg.Schema.Fields[name].Lowercase)
-			if !seen[t] {
-				c.df[scoreTerm{name, t}] += int(f.Counts[t])
-				seen[t] = true
-			}
-			if !fuzzy {
-				continue
-			}
-			n := utf8.RuneCountInString(t)
-			for key, count := range f.Counts {
-				if seen[key] || abs(n-utf8.RuneCountInString(key)) > 1 {
+			for _, t := range analyzedTermsForField(cfg.Schema.Fields[name], word) {
+				if !seen[t] {
+					c.df[scoreTerm{name, t}] += int(f.Counts[t])
+					seen[t] = true
+				}
+				if !fuzzy {
 					continue
 				}
-				if levenshtein(key, t, 1) <= 1 {
-					c.df[scoreTerm{name, key}] += int(count)
-					seen[key] = true
+				n := utf8.RuneCountInString(t)
+				for key, count := range f.Counts {
+					if seen[key] || abs(n-utf8.RuneCountInString(key)) > 1 {
+						continue
+					}
+					if levenshtein(key, t, 1) <= 1 {
+						c.df[scoreTerm{name, key}] += int(count)
+						seen[key] = true
+					}
 				}
 			}
 		}

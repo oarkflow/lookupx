@@ -1,4 +1,4 @@
-package pkg
+package lookupx
 
 import (
 	"bufio"
@@ -182,7 +182,7 @@ func (f FileCheckpoint) Save(ctx context.Context, name string, seq uint64) error
 	return writeCheckpoint(ctx, f.Path, b)
 }
 func writeCheckpoint(ctx context.Context, path string, b []byte) error {
-	if err := os.MkdirAll(dir(path), 0755); err != nil {
+	if err := mkdirAllPrivate(dir(path)); err != nil {
 		return err
 	}
 	tmpFile, err := os.CreateTemp(dir(path), ".checkpoint-*.tmp")
@@ -261,6 +261,12 @@ type BulkOptions struct {
 	Resume            bool
 	SkipBadRecords    bool
 	Progress          func(BulkProgress)
+	// SourceFingerprint binds checkpoints to a source identity; when empty
+	// it is derived from SourceIdentity if the source provides one.
+	SourceFingerprint string
+	// ExpectedBinding, when set, must match the stored checkpoint binding
+	// or resume is refused with ErrCheckpointMismatch.
+	ExpectedBinding *CheckpointBinding
 }
 
 type BulkProgress struct {
@@ -301,13 +307,36 @@ func (ix *Index) IndexFrom(ctx context.Context, src Source, opt BulkOptions) (Bu
 		opt.CheckpointEvery = opt.BatchSize
 	}
 	started := time.Now()
+	binding := CheckpointBinding{SourceFingerprint: opt.SourceFingerprint, SchemaHash: SchemaHash(ix.cfg.Schema)}
+	if binding.SourceFingerprint == "" {
+		binding.SourceFingerprint = SourceFingerprintOf(src)
+	}
 	var resumeAfter uint64
 	if opt.Resume && opt.Checkpoint != nil {
+		if bound, ok := opt.Checkpoint.(BoundCheckpointStore); ok {
+			stored, exists, err := bound.LoadBinding(ctx, opt.Name)
+			if err != nil {
+				return BulkStats{}, err
+			}
+			if exists {
+				if err := stored.verifyAgainst(binding); err != nil {
+					return BulkStats{}, err
+				}
+				if opt.ExpectedBinding != nil {
+					if err := stored.verifyAgainst(*opt.ExpectedBinding); err != nil {
+						return BulkStats{}, err
+					}
+				}
+				resumeAfter = stored.LastSeq
+			}
+		}
 		v, err := opt.Checkpoint.Load(ctx, opt.Name)
 		if err != nil {
 			return BulkStats{}, err
 		}
-		resumeAfter = v
+		if v > resumeAfter {
+			resumeAfter = v
+		}
 		if v > 0 {
 			ix.mu.RLock()
 			empty := ix.nextDocID <= 1
@@ -335,6 +364,7 @@ func (ix *Index) IndexFrom(ctx context.Context, src Source, opt BulkOptions) (Bu
 
 	rec := SourceRecord{Values: make([]SourceValue, 0, len(ix.fieldList))}
 	batch := make([]SourceRecord, 0, opt.BatchSize)
+	var batchBytes, totalBytes uint64
 	var stats BulkStats
 	stats.SourceName = opt.Name
 	lastCheckpointSeen := uint64(0)
@@ -357,6 +387,7 @@ func (ix *Index) IndexFrom(ctx context.Context, src Source, opt BulkOptions) (Bu
 			batch[i].Seq = 0
 		}
 		batch = batch[:0]
+		batchBytes = 0
 		if err != nil {
 			return err
 		}
@@ -364,7 +395,7 @@ func (ix *Index) IndexFrom(ctx context.Context, src Source, opt BulkOptions) (Bu
 			if err := ix.Flush(); err != nil {
 				return err
 			}
-			if err := opt.Checkpoint.Save(ctx, opt.Name, stats.LastSeq); err != nil {
+			if err := saveBoundCheckpoint(ctx, ix, opt, binding, stats.LastSeq); err != nil {
 				return err
 			}
 			lastCheckpointSeen = stats.Seen
@@ -395,6 +426,17 @@ func (ix *Index) IndexFrom(ctx context.Context, src Source, opt BulkOptions) (Bu
 			rec.Reset()
 			continue
 		}
+		recBytes := estimateSourceRecordBytes(&rec)
+		if opt.MaxPartitionBytes > 0 && estimatedLimitExceeded(uint64(opt.MaxPartitionBytes), totalBytes, recBytes) {
+			return stats, fmt.Errorf("%w: IndexFrom exceeds MaxPartitionBytes %d (use partitioned build to split)", ErrTooLarge, opt.MaxPartitionBytes)
+		}
+		totalBytes += recBytes
+		if opt.MaxBatchBytes > 0 && len(batch) > 0 && estimatedLimitExceeded(uint64(opt.MaxBatchBytes), batchBytes, recBytes) {
+			if err := flush(); err != nil {
+				return stats, err
+			}
+		}
+		batchBytes += recBytes
 		batch = batch[:len(batch)+1]
 		slot := &batch[len(batch)-1]
 		slot.ID, slot.Seq = rec.ID, rec.Seq
@@ -416,7 +458,7 @@ func (ix *Index) IndexFrom(ctx context.Context, src Source, opt BulkOptions) (Bu
 		if err := ix.Flush(); err != nil {
 			return stats, err
 		}
-		if err := opt.Checkpoint.Save(ctx, opt.Name, stats.LastSeq); err != nil {
+		if err := saveBoundCheckpoint(ctx, ix, opt, binding, stats.LastSeq); err != nil {
 			return stats, err
 		}
 	}
@@ -426,6 +468,19 @@ func (ix *Index) IndexFrom(ctx context.Context, src Source, opt BulkOptions) (Bu
 		stats.RowsPerSecond = float64(stats.Indexed) / stats.Took.Seconds()
 	}
 	return stats, nil
+}
+
+// saveBoundCheckpoint flushes WAL first, then persists the checkpoint with
+// its binding. Without a WAL the checkpoint is only valid while the index
+// (or its snapshot) survives; the binding records WAL seq to detect misuse.
+func saveBoundCheckpoint(ctx context.Context, ix *Index, opt BulkOptions, binding CheckpointBinding, lastSeq uint64) error {
+	if bound, ok := opt.Checkpoint.(BoundCheckpointStore); ok {
+		b := binding
+		b.LastSeq = lastSeq
+		b.WALSeq = ix.WALSeq()
+		return bound.SaveBinding(ctx, opt.Name, b)
+	}
+	return opt.Checkpoint.Save(ctx, opt.Name, lastSeq)
 }
 
 func (ix *Index) indexSourceBatch(batch []SourceRecord, skipBad bool) (indexed, skipped, lastSeq uint64, err error) {
@@ -456,8 +511,20 @@ func (ix *Index) indexSourceBatch(batch []SourceRecord, skipBad bool) (indexed, 
 
 // Validation and WAL append must precede reserving a DocID, which retires the old row.
 func (ix *Index) applyRecordLocked(rec *SourceRecord, log bool) error {
-	if ix.closed {
-		return os.ErrClosed
+	if err := ix.guardMutationLocked(); err != nil {
+		return err
+	}
+	lim := ix.storageLimits()
+	if len(rec.Values) > lim.MaxFields {
+		return fmt.Errorf("%w: record has %d values (max %d)", ErrTooLarge, len(rec.Values), lim.MaxFields)
+	}
+	for i := range rec.Values {
+		if len(rec.Values[i].String) > lim.MaxFieldBytes {
+			return fmt.Errorf("%w: field value %d bytes (max %d)", ErrTooLarge, len(rec.Values[i].String), lim.MaxFieldBytes)
+		}
+		if len(rec.Values[i].Vector) > lim.MaxVectorDim {
+			return fmt.Errorf("%w: vector dim %d (max %d)", ErrTooLarge, len(rec.Values[i].Vector), lim.MaxVectorDim)
+		}
 	}
 	if rec.ID == "" {
 		return errors.New("id required")
@@ -863,7 +930,9 @@ type JSONBinding struct {
 }
 
 func (s JSONLSource) Open(ctx context.Context) (Cursor, error) {
-	return &jsonlCursor{sc: bufio.NewScanner(s.R), idField: s.IDField, bindings: s.Bindings, seq: 0}, nil
+	sc := bufio.NewScanner(s.R)
+	sc.Buffer(make([]byte, 64<<10), 16<<20)
+	return &jsonlCursor{sc: sc, idField: s.IDField, bindings: s.Bindings, seq: 0}, nil
 }
 
 type jsonlCursor struct {
@@ -1183,7 +1252,7 @@ func (ix *Index) compileLookupValues(vals url.Values) (Query, error) {
 		}
 		// Stored-only aliases are exposed in documents and in the UI, but have
 		// no postings of their own. Compile their filters against the indexed
-		// source field so a visible alias such as work_item can be searched.
+		// source field so a visible alias such as owner can be searched.
 		if opt.StoredOnly && opt.StoredAlias != "" {
 			name = opt.StoredAlias
 			opt, ok = ix.cfg.Schema.Fields[name]

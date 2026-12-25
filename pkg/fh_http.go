@@ -1,8 +1,11 @@
-package pkg
+package lookupx
 
 import (
 	"io"
+	"io/fs"
+	"mime"
 	"os"
+	"path"
 	"strings"
 	"time"
 
@@ -10,6 +13,7 @@ import (
 	"github.com/oarkflow/fh/mw/apikey"
 	"github.com/oarkflow/fh/mw/bodylimit"
 	"github.com/oarkflow/fh/mw/compress"
+	"github.com/oarkflow/fh/mw/cors"
 	"github.com/oarkflow/fh/mw/logger"
 	fhmetrics "github.com/oarkflow/fh/mw/metrics"
 	"github.com/oarkflow/fh/mw/ratelimiter"
@@ -57,7 +61,7 @@ func NewFHApp(handler any) *fh.App {
 	app.Use(
 		recover.New(recover.Config{EnableStackTrace: false}),
 		requestid.New(requestid.Config{}),
-		security.New(),
+		security.New(security.Config{ContentSecurityPolicy: "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"}),
 		logger.New(logger.Config{FormatName: "tiny", Writers: []io.Writer{LogBroadcastWriter()}}),
 	)
 	if h, ok := handler.(*MultiServer); ok {
@@ -85,6 +89,14 @@ func NewFHApp(handler any) *fh.App {
 		app.Use(h.auth.middleware)
 	} else if auth := fhAuthMiddlewares(handler); len(auth) > 0 {
 		app.Use(auth...)
+	}
+	if h, ok := handler.(*MultiServer); ok && len(h.CORSOrigins) > 0 {
+		app.Use(cors.New(cors.Config{
+			AllowOrigins: h.CORSOrigins, AllowCredentials: true,
+			AllowMethods:  []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
+			AllowHeaders:  []string{"Authorization", "Content-Type", "X-API-Key", "X-CSRF-Token", "Idempotency-Key", "X-Request-ID"},
+			ExposeHeaders: []string{"X-Request-ID", "Retry-After", "ETag"},
+		}))
 	}
 	if _, ok := handler.(*MultiServer); ok {
 		app.Use(
@@ -119,17 +131,24 @@ func NewFHApp(handler any) *fh.App {
 		}), h.auth.setup)
 		app.Get("/auth/session", h.auth.status)
 		app.Post("/auth/logout", h.auth.logout)
+		app.Post("/auth/password", h.auth.changePassword)
 		registerMultiServerRoutes(app, h)
 		registerAdminRoutes(app, h)
 		registerPprofRoutes(app, h)
-		root := h.WebDir
-		if root == "" {
-			root = defaultWebDir()
+		if h.WebDir != "" {
+			app.Get("/*", fhstatic.New(h.WebDir, fhstatic.Config{
+				Root: h.WebDir, Index: "index.html", CacheControl: "no-cache",
+				ETag: true, LastModified: true,
+			}))
+		} else if h.WebFS != nil {
+			app.Get("/*", embeddedWebHandler(h.WebFS))
+		} else {
+			root := defaultWebDir()
+			app.Get("/*", fhstatic.New(root, fhstatic.Config{
+				Root: root, Index: "index.html", CacheControl: "no-cache",
+				ETag: true, LastModified: true,
+			}))
 		}
-		app.Get("/*", fhstatic.New(root, fhstatic.Config{
-			Root: root, Index: "index.html", CacheControl: "no-cache",
-			ETag: true, LastModified: true,
-		}))
 	default:
 		app.Get("/*path", func(c fh.Ctx) error { return c.Status(404).SendString("404 page not found\n") })
 	}
@@ -214,4 +233,36 @@ func fhAPIKeyMiddlewares(keys []string) []fh.HandlerFunc {
 
 func isFileUploadRequest(c fh.Ctx) bool {
 	return c.Method() == "POST" && strings.HasSuffix(c.Path(), "/reload-file")
+}
+
+// embeddedWebHandler serves the embedded console (fs rooted at web/).
+func embeddedWebHandler(webFS fs.FS) fh.HandlerFunc {
+	return func(c fh.Ctx) error {
+		name := path.Clean("/" + strings.TrimPrefix(c.Path(), "/"))
+		name = strings.TrimPrefix(name, "/")
+		if name == "" || name == "." {
+			name = "index.html"
+		}
+		if strings.HasPrefix(name, "../") || strings.Contains(name, "/../") {
+			return fhError(c, 404, "not found")
+		}
+		data, err := fs.ReadFile(webFS, name)
+		if err != nil {
+			// SPA fallback for extensionless paths.
+			if path.Ext(name) == "" {
+				data, err = fs.ReadFile(webFS, "index.html")
+				name = "index.html"
+			}
+			if err != nil {
+				return fhError(c, 404, "not found")
+			}
+		}
+		contentType := mime.TypeByExtension(path.Ext(name))
+		if contentType == "" {
+			contentType = "application/octet-stream"
+		}
+		c.Set("Cache-Control", "no-cache")
+		c.Type(contentType)
+		return c.Send(data)
+	}
 }

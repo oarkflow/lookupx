@@ -1,4 +1,4 @@
-package pkg
+package lookupx
 
 import (
 	"context"
@@ -191,7 +191,7 @@ func classifyStringColumn(name string, samples []string) AutoColumn {
 // sampled value already arrives as text (or has been stringified).
 //
 // Name hints are checked before guessing from value shape: numeric-looking
-// codes (CPT codes, ZIP codes, SKUs) are common and must stay keyword fields
+// codes (SKU codes, ZIP codes, SKUs) are common and must stay keyword fields
 // for exact-match/prefix lookup rather than becoming numeric fields just
 // because every sampled value happens to parse as a number.
 func classifyFromValues(name string, samples []string) AutoColumn {

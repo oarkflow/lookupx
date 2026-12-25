@@ -1,4 +1,4 @@
-package pkg
+package lookupx
 
 import (
 	"crypto/rand"
@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +32,7 @@ type adminCredential struct {
 }
 
 type adminAuth struct {
+	server           *MultiServer
 	username         string
 	passwordHash     string
 	manager          *session.SessionManager
@@ -46,14 +48,26 @@ type adminAuth struct {
 	// secret, admin password, or API keys were configured. The public API
 	// (and /health, /metrics) must stay open in that state rather than the
 	// gate denying every request because no credential was ever supplied.
-	disabled bool
+	disabled           bool
+	setupToken         string
+	rateLimitPerMinute int
+	rateMu             sync.Mutex
+	rateWindows        map[string][]time.Time
+	lastUsed           map[string]time.Time
+	loginMu            sync.Mutex
+	loginFailures      map[string]*loginFailure
+}
+
+type loginFailure struct {
+	count       int
+	lockedUntil time.Time
 }
 
 func newAdminAuth(server *MultiServer) *adminAuth {
 	if server == nil {
 		return &adminAuth{disabled: true}
 	}
-	a := &adminAuth{}
+	a := &adminAuth{server: server}
 	for _, raw := range server.SessionTrustedProxies {
 		raw = strings.TrimSpace(raw)
 		if _, subnet, err := net.ParseCIDR(raw); err == nil {
@@ -70,6 +84,9 @@ func newAdminAuth(server *MultiServer) *adminAuth {
 		}
 		a.trustedProxyNets = append(a.trustedProxyNets, &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)})
 	}
+	if (strings.TrimSpace(server.AdminUser) == "") != (strings.TrimSpace(server.AdminPassword) == "") {
+		panic("LOOKUPX_ADMIN_USERNAME and LOOKUPX_ADMIN_PASSWORD must be set together (incomplete bootstrap pair)")
+	}
 	if strings.TrimSpace(server.AdminUser) != "" && strings.TrimSpace(server.AdminPassword) != "" && (!safeRegistryID.MatchString(server.AdminUser) || len(server.AdminPassword) < 12 || len(server.AdminPassword) > 1024) {
 		panic("bootstrap admin username must be 1–64 letters, numbers, underscores, or hyphens and password must be 12–1024 characters")
 	}
@@ -84,7 +101,19 @@ func newAdminAuth(server *MultiServer) *adminAuth {
 	if secure {
 		name = "__Host-lookupx_admin_session"
 	}
-	manager := session.NewSessionManager(kv.NewMemoryStore(),
+	a.rateLimitPerMinute = server.RateLimitPerMinute
+	a.setupToken = strings.TrimSpace(server.SetupToken)
+	// Persistent sessions under the data dir so restarts do not log out
+	// admins; fall back to memory if the store cannot be opened.
+	sessionStore := kv.Store(kv.NewMemoryStore())
+	dataRoot := strings.TrimSpace(server.DataDir)
+	if dataRoot == "" {
+		dataRoot = filepath.Join("data", "indexes")
+	}
+	if fileStore, err := kv.NewFileStore(filepath.Join(dataRoot, "auth", "sessions")); err == nil {
+		sessionStore = fileStore
+	}
+	manager := session.NewSessionManager(sessionStore,
 		session.SessionCookieName(name), session.SessionSecret([]byte(server.SessionSecret)),
 		session.SessionMaxAge(8*time.Hour), session.SessionHTTPOnly(true),
 		session.SessionSecure(secure), session.SessionSameSite(fh.SameSiteStrict), session.SessionPath("/"),
@@ -95,6 +124,19 @@ func newAdminAuth(server *MultiServer) *adminAuth {
 	}
 	if err := a.loadOrBootstrapAdmin(server); err != nil {
 		panic("initialize admin credentials: " + err.Error())
+	}
+	a.credentialMu.RLock()
+	setupPending := a.username == ""
+	a.credentialMu.RUnlock()
+	if setupPending {
+		if a.setupToken == "" {
+			token, err := randomAuthToken(24)
+			if err != nil {
+				panic("generate setup token: " + err.Error())
+			}
+			a.setupToken = token
+		}
+		LogKV("admin_setup_pending", "warning", "first-run admin setup is pending; claim it with the one-time setup token", "setup_token", a.setupToken)
 	}
 	return a
 }
@@ -197,12 +239,16 @@ func (a *adminAuth) setup(c fh.Ctx) error {
 		return fhError(c, 500, "could not read stored admin setup state")
 	}
 	type setupRequest struct {
-		Username string `json:"username"`
-		Password string `json:"password"`
+		Username   string `json:"username"`
+		Password   string `json:"password"`
+		SetupToken string `json:"setup_token"`
 	}
 	var req setupRequest
-	if err := c.BodyParser(&req); err != nil {
+	if err := decodeJSONStrict(c, &req, false); err != nil {
 		return fhError(c, 400, "invalid setup request")
+	}
+	if a.setupToken != "" && !constantTimeStringEqual(a.setupToken, strings.TrimSpace(req.SetupToken)) {
+		return fhError(c, 403, "valid setup token required (see server log or LOOKUPX_SETUP_TOKEN)")
 	}
 	req.Username = strings.TrimSpace(req.Username)
 	if !safeRegistryID.MatchString(req.Username) || len(req.Password) < 12 || len(req.Password) > 1024 {
@@ -227,6 +273,8 @@ func (a *adminAuth) setup(c fh.Ctx) error {
 	if err := a.storeAdminCredential(adminCredential{Username: req.Username, Hash: hash}); err != nil {
 		return fhError(c, 500, "could not save admin credentials")
 	}
+	a.setupToken = "" // one-time
+	a.audit("auth.setup", req.Username, req.Username, "ok")
 	return a.createSession(c, req.Username)
 }
 
@@ -258,6 +306,11 @@ func (a *adminAuth) login(c fh.Ctx) error {
 		return fhError(c, 500, "could not read stored admin credentials")
 	}
 	user, pass, ok := parseBasicAuthorization(c.Get("Authorization"))
+	loginKey := user + "|" + c.IP()
+	if retry := a.loginLockedFor(loginKey); retry > 0 {
+		c.Locals("retry_after", int(retry.Seconds())+1)
+		return fhError(c, 429, "too many failed login attempts; try again later")
+	}
 	a.credentialMu.RLock()
 	wantUser, encodedHash := a.username, a.passwordHash
 	a.credentialMu.RUnlock()
@@ -265,8 +318,12 @@ func (a *adminAuth) login(c fh.Ctx) error {
 	validPassword := ok && encodedHash != "" && verifyAdminPassword(pass, encodedHash)
 	a.passwordVerifyMu.Unlock()
 	if !ok || !constantTimeStringEqual(user, wantUser) || !validPassword {
+		a.recordLoginFailure(loginKey)
+		a.audit("auth.login", user, c.IP(), "failed")
 		return fhError(c, 401, "invalid credentials")
 	}
+	a.clearLoginFailures(loginKey)
+	a.audit("auth.login", wantUser, c.IP(), "ok")
 	return a.createSession(c, wantUser)
 }
 
@@ -336,9 +393,15 @@ func (a *adminAuth) middleware(c fh.Ctx) error {
 			return c.Next()
 		}
 	}
-	if a.validateAPIKey(c) {
+	if authenticated, authorized := a.validateAPIKey(c); authenticated {
 		if !a.requestTransportIsSafe(c) {
 			return fhError(c, 403, "API keys require HTTPS or loopback")
+		}
+		if !authorized {
+			if limited, _ := c.Locals("rate_limited").(bool); limited {
+				return fhError(c, 429, "rate limit exceeded")
+			}
+			return fhError(c, 403, "insufficient scope for this operation")
 		}
 		return c.Next()
 	}
@@ -346,6 +409,9 @@ func (a *adminAuth) middleware(c fh.Ctx) error {
 }
 
 func isProtectedAPIPath(path string) bool {
+	if path == "/healthz" || path == "/readyz" || path == "/openapi.json" || path == "/v1/openapi.json" {
+		return false
+	}
 	return path == "/health" || path == "/metrics" || path == "/v1" || strings.HasPrefix(path, "/v1/")
 }
 
@@ -417,4 +483,143 @@ func sameOriginOrMissing(c fh.Ctx) bool {
 		return true
 	}
 	return sameOrigin(c)
+}
+
+// allowAPIRequest enforces a per-key+IP fixed-window rate limit.
+func (a *adminAuth) allowAPIRequest(keyID, ip string) bool {
+	limit := a.rateLimitPerMinute
+	if limit < 0 {
+		return true
+	}
+	if limit == 0 {
+		limit = 600
+	}
+	now := time.Now()
+	a.rateMu.Lock()
+	defer a.rateMu.Unlock()
+	if a.rateWindows == nil {
+		a.rateWindows = make(map[string][]time.Time)
+	}
+	k := keyID + "|" + ip
+	window := a.rateWindows[k][:0]
+	for _, t := range a.rateWindows[k] {
+		if now.Sub(t) < time.Minute {
+			window = append(window, t)
+		}
+	}
+	if len(window) >= limit {
+		a.rateWindows[k] = window
+		return false
+	}
+	a.rateWindows[k] = append(window, now)
+	if len(a.rateWindows) > 100000 {
+		for key, times := range a.rateWindows {
+			if len(times) == 0 || now.Sub(times[len(times)-1]) >= time.Minute {
+				delete(a.rateWindows, key)
+			}
+		}
+	}
+	return true
+}
+
+func (a *adminAuth) touchKey(id string) {
+	a.rateMu.Lock()
+	defer a.rateMu.Unlock()
+	if a.lastUsed == nil {
+		a.lastUsed = make(map[string]time.Time)
+	}
+	a.lastUsed[id] = time.Now().UTC()
+}
+
+func (a *adminAuth) keyLastUsed(id string) (time.Time, bool) {
+	a.rateMu.Lock()
+	defer a.rateMu.Unlock()
+	t, ok := a.lastUsed[id]
+	return t, ok
+}
+
+func (a *adminAuth) loginLockedFor(key string) time.Duration {
+	a.loginMu.Lock()
+	defer a.loginMu.Unlock()
+	if f := a.loginFailures[key]; f != nil {
+		if remaining := time.Until(f.lockedUntil); remaining > 0 {
+			return remaining
+		}
+	}
+	return 0
+}
+
+func (a *adminAuth) recordLoginFailure(key string) {
+	a.loginMu.Lock()
+	defer a.loginMu.Unlock()
+	if a.loginFailures == nil {
+		a.loginFailures = make(map[string]*loginFailure)
+	}
+	f := a.loginFailures[key]
+	if f == nil {
+		f = &loginFailure{}
+		a.loginFailures[key] = f
+	}
+	f.count++
+	if f.count >= 5 {
+		// Exponential backoff: 30s, 60s, 120s, ... capped at 15m.
+		shift := f.count - 5
+		if shift > 5 {
+			shift = 5
+		}
+		f.lockedUntil = time.Now().Add(time.Duration(30<<shift) * time.Second)
+	}
+	if len(a.loginFailures) > 100000 {
+		a.loginFailures = make(map[string]*loginFailure)
+	}
+}
+
+func (a *adminAuth) clearLoginFailures(key string) {
+	a.loginMu.Lock()
+	defer a.loginMu.Unlock()
+	delete(a.loginFailures, key)
+}
+
+// changePassword rotates the admin password (session + CSRF required).
+func (a *adminAuth) changePassword(c fh.Ctx) error {
+	if err := a.requireAdmin(c, true); err != nil {
+		return err
+	}
+	var req struct {
+		CurrentPassword string `json:"current_password"`
+		NewPassword     string `json:"new_password"`
+	}
+	if err := decodeJSONStrict(c, &req, false); err != nil {
+		return fhError(c, 400, "invalid password change request")
+	}
+	if len(req.NewPassword) < 12 || len(req.NewPassword) > 1024 {
+		return fhError(c, 400, "new password must be 12-1024 characters")
+	}
+	a.credentialMu.RLock()
+	username, encodedHash := a.username, a.passwordHash
+	a.credentialMu.RUnlock()
+	a.passwordVerifyMu.Lock()
+	valid := verifyAdminPassword(req.CurrentPassword, encodedHash)
+	a.passwordVerifyMu.Unlock()
+	if !valid {
+		return fhError(c, 401, "current password is incorrect")
+	}
+	hash, err := hashAdminPassword(req.NewPassword)
+	if err != nil {
+		return fhError(c, 500, "could not hash new password")
+	}
+	a.credentialMu.Lock()
+	err = a.storeAdminCredential(adminCredential{Username: username, Hash: hash})
+	a.credentialMu.Unlock()
+	if err != nil {
+		return fhError(c, 500, "could not save new password")
+	}
+	a.audit("auth.password_change", username, username, "ok")
+	return c.JSON(map[string]any{"ok": true})
+}
+
+func (a *adminAuth) audit(action, actor, target, result string) {
+	if a != nil && a.server != nil {
+		a.server.recordAudit(action, actor, target, result)
+	}
 }

@@ -1,4 +1,4 @@
-package pkg
+package lookupx
 
 import (
 	"context"
@@ -37,6 +37,9 @@ type TaskManager struct {
 	seq     uint64
 	tasks   map[string]*TaskInfo
 	cancels map[string]context.CancelFunc
+	order   []string
+	// MaxRetained bounds finished-task retention (default 256).
+	MaxRetained int
 }
 
 func NewTaskManager() *TaskManager {
@@ -49,6 +52,8 @@ func (tm *TaskManager) StartReload(parent context.Context, mgr *MultiIndexManage
 	tm.mu.Lock()
 	tm.tasks[id] = ti
 	tm.cancels[id] = cancel
+	tm.order = append(tm.order, id)
+	tm.evictLocked()
 	tm.mu.Unlock()
 	go func() {
 		tm.update(id, func(t *TaskInfo) { t.Status = TaskRunning; t.StartedAt = time.Now() })
@@ -69,6 +74,7 @@ func (tm *TaskManager) StartReload(parent context.Context, mgr *MultiIndexManage
 		} else {
 			t.Status = TaskSucceeded
 		}
+		tm.evictLocked()
 	}()
 	return id
 }
@@ -115,4 +121,35 @@ func (m *MultiIndexManager) Tasks() *TaskManager {
 	tm := NewTaskManager()
 	v, _ := managerTasks.LoadOrStore(m, tm)
 	return v.(*TaskManager)
+}
+
+// evictLocked drops oldest finished tasks beyond MaxRetained.
+func (tm *TaskManager) evictLocked() {
+	maxRetained := tm.MaxRetained
+	if maxRetained <= 0 {
+		maxRetained = 256
+	}
+	for len(tm.tasks) > maxRetained && len(tm.order) > 0 {
+		oldest := tm.order[0]
+		t := tm.tasks[oldest]
+		if t != nil && (t.Status == TaskRunning || t.Status == TaskQueued) {
+			break
+		}
+		tm.order = tm.order[1:]
+		delete(tm.tasks, oldest)
+		delete(tm.cancels, oldest)
+	}
+}
+
+// Close cancels all running tasks (graceful shutdown).
+func (tm *TaskManager) Close() {
+	tm.mu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(tm.cancels))
+	for _, c := range tm.cancels {
+		cancels = append(cancels, c)
+	}
+	tm.mu.Unlock()
+	for _, c := range cancels {
+		c()
+	}
 }

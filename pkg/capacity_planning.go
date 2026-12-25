@@ -1,4 +1,4 @@
-package pkg
+package lookupx
 
 import (
 	"encoding/json"
@@ -105,7 +105,7 @@ type PartitionDataset struct {
 
 func (c *PartitionDataset) Save(path string) error {
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := mkdirAllPrivate(dir); err != nil {
 		return err
 	}
 	b, err := json.MarshalIndent(c, "", "  ")
@@ -131,19 +131,35 @@ func (c *PartitionDataset) Save(path string) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	if err = os.Rename(tmp, path); err != nil {
+	if err = renameReplace(tmp, path); err != nil {
 		return err
 	}
 	return syncDir(dir)
 }
 func LoadPartitionDataset(path string) (PartitionDataset, error) {
 	var c PartitionDataset
-	b, err := os.ReadFile(path)
+	b, err := readFileBounded(path, 256<<20)
 	if err != nil {
 		return c, err
 	}
-	err = json.Unmarshal(b, &c)
-	return c, err
+	if err = json.Unmarshal(b, &c); err != nil {
+		return c, err
+	}
+	// Catalog paths are untrusted: generation dirs must be contained in Root.
+	if c.Root != "" {
+		for _, man := range c.Generations {
+			if man.Path == "" {
+				continue
+			}
+			if _, err := containedJoin(c.Root, cleanIndexID(man.IndexID), filepath.Base(man.Path)); err != nil {
+				return c, err
+			}
+			if err := validateGenerationName(filepath.Base(man.Path)); err != nil {
+				return c, err
+			}
+		}
+	}
+	return c, nil
 }
 
 func PlanBillionRowDeployment(indexID string, estimatedRows int64, budget MemoryBudget) map[string]any {

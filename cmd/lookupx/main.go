@@ -3,22 +3,29 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
 	"golang.org/x/term"
 
+	lookupxweb "github.com/oarkflow/lookupx"
 	lookup "github.com/oarkflow/lookupx/pkg"
 
 	// Blank-imported so their database/sql drivers ("pgx", "mysql", "sqlite")
@@ -29,6 +36,13 @@ import (
 	_ "github.com/oarkflow/squealx/drivers/sqlite"
 )
 
+// version is set via -ldflags "-X main.version=vX.Y.Z" for releases.
+var (
+	version = "dev"
+	commit  = ""
+	date    = ""
+)
+
 func main() {
 	loadDotEnvFile(".env")
 	if len(os.Args) < 2 {
@@ -36,6 +50,14 @@ func main() {
 		return
 	}
 	switch os.Args[1] {
+	case "version", "--version", "-version":
+		versionCmd(os.Args[2:])
+	case "help", "-h", "--help":
+		if len(os.Args) > 2 {
+			helpCmd(os.Args[2])
+		} else {
+			usage()
+		}
 	case "serve":
 		serveCmd(os.Args[2:])
 	case "demo":
@@ -56,15 +78,115 @@ func main() {
 		generationsCmd(os.Args[2:])
 	case "plan":
 		planCmd(os.Args[2:])
+	case "healthcheck":
+		healthcheckCmd(os.Args[2:])
+	case "replicate":
+		replicateCmd(os.Args[2:])
+	case "promote":
+		promoteCmd(os.Args[2:])
 	default:
-		usage()
+		fmt.Fprintf(os.Stderr, "unknown command %q\n\n", os.Args[1])
+		usageTo(os.Stderr)
+		os.Exit(2)
 	}
 }
 
-func usage() {
-	fmt.Print(`lookupx CLI
+func versionCmd(args []string) {
+	jsonOut := false
+	for _, arg := range args {
+		if arg == "--json" || arg == "-json" {
+			jsonOut = true
+		} else {
+			fmt.Fprintf(os.Stderr, "unknown version flag %q\n", arg)
+			os.Exit(2)
+		}
+	}
+	info := map[string]any{"version": version, "commit": commit, "date": date, "go": runtime.Version()}
+	if build, ok := debug.ReadBuildInfo(); ok {
+		info["module"] = build.Main.Path
+		if build.Main.Version != "" {
+			info["module_version"] = build.Main.Version
+		}
+		for _, setting := range build.Settings {
+			if setting.Key == "vcs.revision" {
+				info["commit"] = setting.Value
+			}
+		}
+	}
+	if jsonOut {
+		b, _ := jsonMarshalIndent(info)
+		fmt.Println(string(b))
+		return
+	}
+	fmt.Printf("lookupx %s (%s)\n", version, runtime.Version())
+}
+
+func healthcheckCmd(args []string) {
+	addr := os.Getenv("ADDR")
+	if addr == "" {
+		addr = "127.0.0.1:8089"
+	}
+	for i := 0; i < len(args); i++ {
+		if args[i] == "-addr" && i+1 < len(args) {
+			addr = args[i+1]
+			i++
+		} else {
+			fmt.Fprintf(os.Stderr, "unknown healthcheck flag %q\n", args[i])
+			os.Exit(2)
+		}
+	}
+	if strings.HasPrefix(addr, "0.0.0.0:") {
+		addr = "127.0.0.1:" + strings.TrimPrefix(addr, "0.0.0.0:")
+	}
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get("http://" + addr + "/healthz")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "healthcheck: %v\n", err)
+		os.Exit(1)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		fmt.Fprintf(os.Stderr, "healthcheck: status %s\n", resp.Status)
+		os.Exit(1)
+	}
+	fmt.Println("ok")
+}
+
+var commandHelp = map[string]string{
+	"serve":          "lookupx serve [-addr 127.0.0.1:8089] [-config file.bcl] [-data dir] [-storage disk|memory] [-web dir] [-tls-cert f -tls-key f [-tls-client-ca f]]\nDefaults: loopback bind, embedded web UI, no config unless -config/LOOKUPX_CONFIG set or config/lookupx.bcl exists.",
+	"demo":           "lookupx demo [-rows N] [--json]",
+	"search":         "lookupx search -index ID [-rows N] [-q query] [-limit N] [--json]",
+	"persist-demo":   "lookupx persist-demo [-rows N] [-data dir] [--json]",
+	"restore-search": "lookupx restore-search -index ID [-data dir] [-q query] [-limit N] [--json]",
+	"validate":       "lookupx validate -index ID [-data dir]  (JSON report; exit 2 if invalid)",
+	"repair":         "lookupx repair -index ID [-data dir] [--dry-run] [--yes]  (writes a repaired generation)",
+	"compact":        "lookupx compact -index ID [-data dir] [-keep N] [--dry-run] [--yes]  (deletes old generations)",
+	"generations":    "lookupx generations -index ID [-data dir]  (JSON)",
+	"plan":           "lookupx plan -index ID [-rows N]  (JSON)",
+	"version":        "lookupx version [--json]",
+	"healthcheck":    "lookupx healthcheck [-addr host:port]  (GET /healthz; exit 1 if unhealthy)",
+	"replicate":      "lookupx replicate -index <id> -primary <url> [-config config/lookupx.bcl] [-data ./data/replica] [-once]  (token: LOOKUPX_REPLICATION_TOKEN)",
+	"promote":        "lookupx promote [-state ./data/replica/replication-state.json]",
+}
+
+func helpCmd(cmd string) {
+	if text, ok := commandHelp[cmd]; ok {
+		fmt.Println(text)
+		return
+	}
+	fmt.Fprintf(os.Stderr, "unknown command %q\n\n", cmd)
+	usageTo(os.Stderr)
+	os.Exit(2)
+}
+
+func usage() { usageTo(os.Stdout) }
+
+func usageTo(out *os.File) {
+	fmt.Fprint(out, `lookupx CLI
 
 Commands:
+  version         Print version and build info
   serve           Start HTTP API server (create indexes via API or web UI)
   demo            Build demo indexes and print indexing/search latency
   search          Build one demo index and run a lookup query
@@ -75,9 +197,13 @@ Commands:
   compact         Remove old persisted generations
   generations     List persisted generations
   plan            Print a 1B-row partition/batch deployment plan
+  healthcheck     Check a running server (for Docker/systemd probes)
+  replicate       Pull WAL entries from a primary into a local replica index
+  promote         Promote a replica state file to primary (term bump)
 
 Examples:
-  lookupx serve -addr 0.0.0.0:8089
+  lookupx serve            (127.0.0.1:8089, embedded UI)
+  lookupx serve -addr 0.0.0.0:8089   (explicit non-loopback)
   lookupx demo -rows 100000
   lookupx search -index my_index -rows 100000 -q 'term=key-0013&group_id=4&date_key=2026-01-01'
   lookupx persist-demo -rows 100000 -data ./data/indexes
@@ -107,20 +233,22 @@ HTTP API:
 func serveCmd(args []string) {
 	lookup.EnableLogStreaming()
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
-	addr := fs.String("addr", getenv("ADDR", "0.0.0.0:8089"), "listen address")
+	addr := fs.String("addr", getenv("ADDR", "127.0.0.1:8089"), "listen address (loopback by default; set 0.0.0.0:8089 explicitly to expose)")
 	maxHeapBytesStr := fs.String("max-heap-bytes", getenv("LOOKUPX_MAX_HEAP_BYTES", "0"), "soft memory limit (GOMEMLIMIT) in bytes; 0 leaves Go's default GC behavior unchanged. Profiling is served natively via fh at /admin/debug/pprof (admin session required)")
-	configPath := fs.String("config", getenv("LOOKUPX_CONFIG", "config/lookupx.bcl"), "BCL configuration file; set empty to start without configured indexes")
+	configPath := fs.String("config", getenv("LOOKUPX_CONFIG", ""), "BCL configuration file; empty = config/lookupx.bcl if present, else no configured indexes")
 	apiKey := fs.String("api-key", getenv("LOOKUPX_API_KEY", ""), "optional API key")
-	webDir := fs.String("web", getenv("LOOKUPX_WEB_DIR", ""), "serve frontend files from this directory (default: ./web)")
+	apiKeyFile := fs.String("api-key-file", getenv("LOOKUPX_API_KEY_FILE", ""), "file containing an API key (preferred over -api-key, which is visible in ps)")
+	tlsCert := fs.String("tls-cert", getenv("LOOKUPX_TLS_CERT", ""), "TLS certificate file")
+	tlsKey := fs.String("tls-key", getenv("LOOKUPX_TLS_KEY", ""), "TLS private key file")
+	tlsClientCA := fs.String("tls-client-ca", getenv("LOOKUPX_TLS_CLIENT_CA", ""), "client CA bundle for mTLS (requires -tls-cert/-tls-key)")
+	webDir := fs.String("web", getenv("LOOKUPX_WEB_DIR", ""), "serve frontend files from this directory (default: embedded UI)")
 	dataDir := fs.String("data", getenv("LOOKUPX_DATA_DIR", "./data/indexes"), "persistent index directory")
 	storage := fs.String("storage", getenv("LOOKUPX_STORAGE", "disk"), "index storage: disk (partitioned low-memory) or memory")
 	adminUser := getenv("LOOKUPX_ADMIN_USERNAME", "")
 	adminPassword := getenv("LOOKUPX_ADMIN_PASSWORD", "")
 	adminUser = strings.TrimSpace(adminUser)
-	if adminUser == "" || strings.TrimSpace(adminPassword) == "" {
-		// An incomplete pair is not a bootstrap credential; let the browser
-		// create the first admin account instead.
-		adminUser, adminPassword = "", ""
+	if (adminUser == "") != (strings.TrimSpace(adminPassword) == "") {
+		log.Fatal("LOOKUPX_ADMIN_USERNAME and LOOKUPX_ADMIN_PASSWORD must be set together (incomplete bootstrap pair)")
 	}
 	sessionSecret := getenv("LOOKUPX_SESSION_SECRET", "")
 	sessionTrustedProxies := splitNonEmptyCSV(getenv("LOOKUPX_SESSION_TRUSTED_PROXIES", ""))
@@ -129,12 +257,32 @@ func serveCmd(args []string) {
 		log.Fatalf("LOOKUPX_SESSION_SECURE must be true or false: %v", err)
 	}
 	_ = fs.Parse(args)
+	flagSet := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { flagSet[f.Name] = true })
+	if *apiKey != "" {
+		log.Print("warning: -api-key is visible in the process list; prefer LOOKUPX_API_KEY or -api-key-file")
+	}
+	if envKey := os.Getenv("LOOKUPX_API_KEY"); envKey != "" && *apiKey == "" {
+		*apiKey = envKey
+	}
+	if *apiKeyFile != "" {
+		raw, err := os.ReadFile(*apiKeyFile)
+		if err != nil {
+			log.Fatalf("read -api-key-file: %v", err)
+		}
+		*apiKey = strings.TrimSpace(string(raw))
+	}
+	if *configPath == "" && !flagSet["config"] {
+		if _, err := os.Stat("config/lookupx.bcl"); err == nil {
+			*configPath = "config/lookupx.bcl"
+		}
+	}
 	*storage = strings.ToLower(strings.TrimSpace(*storage))
 	if *storage != "memory" && *storage != "disk" {
 		log.Fatal("-storage must be memory or disk")
 	}
-	if len(sessionSecret) < 32 {
-		log.Fatal("LOOKUPX_SESSION_SECRET must contain at least 32 characters in .env")
+	if sessionSecret != "" && len(sessionSecret) < 32 {
+		log.Fatal("LOOKUPX_SESSION_SECRET must contain at least 32 characters")
 	}
 	maxHeapBytes, err := strconv.ParseInt(strings.TrimSpace(*maxHeapBytesStr), 10, 64)
 	if err != nil {
@@ -167,10 +315,11 @@ func serveCmd(args []string) {
 			log.Fatalf("build indexes from BCL config: %v", err)
 		}
 		startupConfig = cfg
-		if *addr == "0.0.0.0:8089" && cfg.Addr != "" {
+		// Precedence: flag > env > config file.
+		if !flagSet["addr"] && os.Getenv("ADDR") == "" && cfg.Addr != "" {
 			*addr = cfg.Addr
 		}
-		if *dataDir == "./data/indexes" && cfg.DataDir != "" {
+		if !flagSet["data"] && os.Getenv("LOOKUPX_DATA_DIR") == "" && cfg.DataDir != "" {
 			*dataDir = cfg.DataDir
 		}
 		configuredIDs := make(map[string]struct{}, len(cfg.Indexes))
@@ -188,26 +337,77 @@ func serveCmd(args []string) {
 	if *apiKey != "" {
 		keys = append(keys, *apiKey)
 	}
-	app := lookup.NewFHApp(&lookup.MultiServer{Manager: mgr, APIKeys: keys, AdminUser: adminUser, AdminPassword: adminPassword, SessionSecret: sessionSecret, SessionSecure: sessionSecure, SessionTrustedProxies: sessionTrustedProxies, ConfigPath: *configPath, WebDir: *webDir, DataDir: *dataDir, Storage: *storage})
+	if sessionSecret == "" {
+		if !isLoopbackAddr(*addr) {
+			log.Fatal("LOOKUPX_SESSION_SECRET is required when binding a non-loopback address")
+		}
+		secret, path, err := loadOrCreateSessionSecret(*dataDir)
+		if err != nil {
+			log.Fatalf("session secret: %v", err)
+		}
+		sessionSecret = secret
+		lookup.LogKV("session_secret_generated", "path", path, "note", "persisted with 0600 permissions; set LOOKUPX_SESSION_SECRET to override")
+	}
+	if (*tlsCert == "") != (*tlsKey == "") {
+		log.Fatal("-tls-cert and -tls-key must be set together")
+	}
+	if *tlsClientCA != "" && *tlsCert == "" {
+		log.Fatal("-tls-client-ca requires -tls-cert/-tls-key")
+	}
+	ready := &atomicBool{}
+	if startupConfig == nil && *storage != "disk" {
+		ready.set(true)
+	}
+	server := &lookup.MultiServer{Manager: mgr, APIKeys: keys, AdminUser: adminUser, AdminPassword: adminPassword, SessionSecret: sessionSecret, SessionSecure: sessionSecure, SessionTrustedProxies: sessionTrustedProxies, ConfigPath: *configPath, WebDir: *webDir, DataDir: *dataDir, Storage: *storage,
+		SetupToken: os.Getenv("LOOKUPX_SETUP_TOKEN"), CORSOrigins: splitNonEmptyCSV(os.Getenv("LOOKUPX_CORS_ORIGINS")),
+		AllowPrivateDatasources: lookup.AllowPrivateDatasourceTargets(), Ready: ready.get}
+	if *webDir == "" {
+		server.WebFS = lookupxweb.WebFS()
+	}
+	if raw := os.Getenv("LOOKUPX_RATE_LIMIT_PER_MINUTE"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil {
+			server.RateLimitPerMinute = n
+		} else {
+			log.Fatalf("LOOKUPX_RATE_LIMIT_PER_MINUTE must be an integer: %v", err)
+		}
+	}
+	app := lookup.NewFHApp(server)
 	listenResult := make(chan error, 1)
-	go func() { listenResult <- app.ListenWithGracefulShutdown(*addr) }()
+	go func() {
+		switch {
+		case *tlsClientCA != "":
+			listenResult <- serveMTLS(app, *addr, *tlsCert, *tlsKey, *tlsClientCA)
+		case *tlsCert != "":
+			listenResult <- app.ListenTLSWithGracefulShutdown(*addr, *tlsCert, *tlsKey)
+		default:
+			listenResult <- app.ListenWithGracefulShutdown(*addr)
+		}
+	}()
 	if err := waitForListener(*addr, listenResult, 15*time.Second); err != nil {
 		cancelStartup()
 		log.Fatal(err)
 	}
 	lookup.LogKV("server_listening", "address", *addr, "storage", *storage, "indexes", len(mgr.List()), "web_console", "/")
 	if startupConfig != nil {
-		go warmConfiguredIndexes(ctx, mgr, startupConfig, *storage, *dataDir)
+		go func() {
+			warmConfiguredIndexes(ctx, mgr, startupConfig, *storage, *dataDir)
+			ready.set(true)
+		}()
 	} else if *storage == "disk" {
 		go func() {
 			if err := mgr.RestorePersistent(ctx, lookup.FileSegmentStore{Root: *dataDir}); err != nil && ctx.Err() == nil {
 				lookup.LogKV("index_restore_failed", "error", err)
 			}
 			lookup.WarmAllPublishedPartitions(ctx, mgr, *dataDir)
+			ready.set(true)
 		}()
+	} else {
+		ready.set(true)
 	}
 	listenErr := <-listenResult
 	cancelStartup()
+	// Graceful shutdown: drain/cancel background tasks and close indexes.
+	mgr.Close()
 	if listenErr != nil {
 		log.Fatal(listenErr)
 	}
@@ -351,50 +551,6 @@ func warmConfiguredIndexes(ctx context.Context, mgr *lookup.MultiIndexManager, c
 	}
 }
 
-// partitionBuildDirPattern matches the flat partition-build directories
-// BuildPartitionedPersistent writes directly under dataDir, e.g.
-// "cpt-b12979bb625fd33a10777ebb0-p000003". It is index-ID-agnostic so it
-// also catches directories left behind by an index ID that no longer exists
-// in the config (e.g. after a rename).
-var partitionBuildDirPattern = regexp.MustCompile(`-b[0-9a-f]+-p\d+$`)
-
-// clearStaleIndexData wipes all persisted index data (per-index catalog
-// directories and their flat partition-build directories) on every fresh
-// server start, so each start is a guaranteed full rebuild from the
-// configured datasources rather than a reuse of whatever was last on disk.
-// This also catches directories left by an index ID no longer in the config,
-// e.g. after a rename. It never touches non-index directories under dataDir,
-// such as "auth" (admin/session store).
-func clearStaleIndexData(dataDir string, configuredIDs map[string]struct{}) ([]string, error) {
-	entries, err := os.ReadDir(dataDir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	var removed []string
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		lower := strings.ToLower(name)
-		_, isConfiguredIndex := configuredIDs[lower]
-		if !isConfiguredIndex && !partitionBuildDirPattern.MatchString(lower) {
-			continue
-		}
-		if err := os.RemoveAll(filepath.Join(dataDir, name)); err != nil {
-			return removed, fmt.Errorf("remove index data %q: %w", name, err)
-		}
-		removed = append(removed, name)
-	}
-	return removed, nil
-}
-
-// startIndexProgress renders one updating terminal line and emits periodic
-// structured progress events for line-oriented consoles. LogKV clears and
-// redraws the terminal line around those events.
 func startIndexProgress(ctx context.Context, mgr *lookup.MultiIndexManager, id string) func() {
 	stop := make(chan struct{})
 	done := make(chan struct{})
@@ -548,31 +704,37 @@ func splitNonEmptyCSV(value string) []string {
 	return values
 }
 
-// loadDotEnvFile loads simple KEY=VALUE entries without replacing values already
-// supplied by the process environment. It runs before BCL env() interpolation.
+// loadDotEnvFile loads KEY=VALUE entries without replacing process env.
+// Handles BOM, export prefix, quoted values, inline comments on unquoted
+// values, and long lines.
 func loadDotEnvFile(path string) {
 	f, err := os.Open(path)
 	if err != nil {
 		return
 	}
 	defer f.Close()
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
+	reader := bufio.NewReaderSize(f, 64<<10)
+	for {
+		raw, err := reader.ReadString('\n')
+		line := strings.TrimSpace(strings.TrimPrefix(raw, "\ufeff"))
+		if line != "" && !strings.HasPrefix(line, "#") {
+			line = strings.TrimPrefix(line, "export ")
+			if key, value, ok := strings.Cut(line, "="); ok {
+				key, value = strings.TrimSpace(key), strings.TrimSpace(value)
+				if len(value) >= 2 && ((value[0] == '"' && value[len(value)-1] == '"') || (value[0] == '\'' && value[len(value)-1] == '\'')) {
+					value = value[1 : len(value)-1]
+				} else if idx := strings.Index(value, " #"); idx >= 0 {
+					value = strings.TrimSpace(value[:idx])
+				}
+				if key != "" {
+					if _, exists := os.LookupEnv(key); !exists {
+						_ = os.Setenv(key, value)
+					}
+				}
+			}
 		}
-		line = strings.TrimPrefix(line, "export ")
-		key, value, ok := strings.Cut(line, "=")
-		key, value = strings.TrimSpace(key), strings.TrimSpace(value)
-		if !ok || key == "" {
-			continue
-		}
-		if len(value) >= 2 && ((value[0] == '"' && value[len(value)-1] == '"') || (value[0] == '\'' && value[len(value)-1] == '\'')) {
-			value = value[1 : len(value)-1]
-		}
-		if _, exists := os.LookupEnv(key); !exists {
-			_ = os.Setenv(key, value)
+		if err != nil {
+			return
 		}
 	}
 }
@@ -580,6 +742,7 @@ func loadDotEnvFile(path string) {
 func demoCmd(args []string) {
 	fs := flag.NewFlagSet("demo", flag.ExitOnError)
 	rows := fs.Int("rows", 100000, "rows per index")
+	jsonOut := fs.Bool("json", false, "JSON output")
 	_ = fs.Parse(args)
 	mgr := lookup.NewMultiIndexManager()
 	if err := lookup.RegisterDemoIndexes(mgr, *rows); err != nil {
@@ -593,7 +756,12 @@ func demoCmd(args []string) {
 		raw := sampleQuery(id)
 		q := lookup.ParseLookupQuery(raw)
 		hits, totalNS, avgNS := lookup.TimeSearch(ix, q, 5, 1000)
-		fmt.Printf("index=%s query=%q hits=%d total_query_ns=%d avg_query_ns=%d loops=1000\n", id, raw, hits, totalNS, avgNS)
+		if *jsonOut {
+			b, _ := jsonMarshalIndent(map[string]any{"index": id, "query": raw, "hits": hits, "total_query_ns": totalNS, "avg_query_ns": avgNS, "loops": 1000})
+			fmt.Println(string(b))
+		} else {
+			fmt.Printf("index=%s query=%q hits=%d total_query_ns=%d avg_query_ns=%d loops=1000\n", id, raw, hits, totalNS, avgNS)
+		}
 	}
 }
 
@@ -717,10 +885,10 @@ func demoSource(ix *lookup.Index, indexID string, rows int) lookup.Source {
 func codeFor(indexID string, i int) string {
 	switch strings.ToLower(indexID) {
 	case "dataset_b":
-		codes := [...]string{"A00.0", "E11.9", "I10", "J45.909", "M54.5", "R51", "S72.001A", "N39.0"}
+		codes := [...]string{"key-1011", "key-1012", "key-1013", "key-1014", "key-1015", "key-2000", "key-1053", "key-2025"}
 		return codes[i%len(codes)]
 	case "dataset_c":
-		codes := [...]string{"A0428", "A0429", "E0114", "J1100", "J1885", "G0008", "Q9967", "L1830"}
+		codes := [...]string{"key-2011", "key-2012", "key-2013", "key-2014", "key-2015", "key-3000", "key-2053", "key-3025"}
 		return codes[i%len(codes)]
 	default:
 		codes := [...]string{"key-0011", "key-0012", "key-0013", "key-0014", "key-0015", "key-3000", "key-0053", "key-5025", "key-6415", "key-1046"}
@@ -730,10 +898,10 @@ func codeFor(indexID string, i int) string {
 
 func firstTerm(indexID string) string {
 	if indexID == "dataset_b" {
-		return "E11.9"
+		return "key-1013"
 	}
 	if indexID == "dataset_c" {
-		return "A0428"
+		return "key-2013"
 	}
 	return "key-0013"
 }
@@ -772,9 +940,23 @@ func repairCmd(args []string) {
 	fs := flag.NewFlagSet("repair", flag.ExitOnError)
 	id := fs.String("index", "", "index id (required)")
 	data := fs.String("data", "./data/indexes", "persistent index directory")
+	dryRun := fs.Bool("dry-run", false, "validate and report without writing")
+	yes := fs.Bool("yes", false, "confirm writing a repaired generation")
 	_ = fs.Parse(args)
 	if *id == "" {
 		log.Fatal("-index flag is required")
+	}
+	if *dryRun {
+		rep, err := lookup.ValidatePersistentIndex(context.Background(), lookup.FileSegmentStore{Root: *data}, *id, lookup.Config{})
+		if err != nil && len(rep.Issues) == 0 {
+			log.Fatal(err)
+		}
+		b, _ := jsonMarshalIndent(map[string]any{"dry_run": true, "validation": rep})
+		fmt.Println(string(b))
+		return
+	}
+	if !*yes {
+		log.Fatal("repair writes a new generation; re-run with --yes (or --dry-run to preview)")
 	}
 	man, rep, err := lookup.RepairPersistentIndex(context.Background(), lookup.FileSegmentStore{Root: *data}, *id, lookup.Config{})
 	if err != nil {
@@ -789,9 +971,26 @@ func compactCmd(args []string) {
 	id := fs.String("index", "", "index id (required)")
 	data := fs.String("data", "./data/indexes", "persistent index directory")
 	keep := fs.Int("keep", 2, "generations to keep")
+	dryRun := fs.Bool("dry-run", false, "list generations that would be removed")
+	yes := fs.Bool("yes", false, "confirm deleting old generations")
 	_ = fs.Parse(args)
 	if *id == "" {
 		log.Fatal("-index flag is required")
+	}
+	if *keep < 1 {
+		log.Fatal("-keep must be at least 1")
+	}
+	if *dryRun {
+		gens, err := lookup.ListIndexGenerations(context.Background(), lookup.FileSegmentStore{Root: *data}, *id)
+		if err != nil {
+			log.Fatal(err)
+		}
+		b, _ := jsonMarshalIndent(map[string]any{"dry_run": true, "keep": *keep, "generations": gens})
+		fmt.Println(string(b))
+		return
+	}
+	if !*yes {
+		log.Fatal("compact deletes old generations; re-run with --yes (or --dry-run to preview)")
 	}
 	removed, err := lookup.CompactPersistentGenerations(context.Background(), lookup.FileSegmentStore{Root: *data}, *id, lookup.GenerationPolicy{KeepLast: *keep})
 	if err != nil {
@@ -820,7 +1019,7 @@ func generationsCmd(args []string) {
 func planCmd(args []string) {
 	fs := flag.NewFlagSet("plan", flag.ExitOnError)
 	id := fs.String("index", "", "index id (required)")
-	rows := fs.Int64("rows", 1_000_000_000, "estimated rows")
+	rows := fs.Int64("rows", 1_000_000, "estimated rows")
 	_ = fs.Parse(args)
 	if *id == "" {
 		log.Fatal("-index flag is required")
@@ -831,4 +1030,162 @@ func planCmd(args []string) {
 
 func jsonMarshalIndent(v any) ([]byte, error) {
 	return lookup.JSONMarshalIndent(v)
+}
+
+type atomicBool struct{ v int32 }
+
+func (a *atomicBool) set(v bool) {
+	if v {
+		atomic.StoreInt32(&a.v, 1)
+	} else {
+		atomic.StoreInt32(&a.v, 0)
+	}
+}
+func (a *atomicBool) get() bool { return atomic.LoadInt32(&a.v) == 1 }
+
+func isLoopbackAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// loadOrCreateSessionSecret persists a generated secret (0600) under the
+// data dir so loopback dev mode works without configuration and survives
+// restarts. The secret itself is never printed.
+func loadOrCreateSessionSecret(dataDir string) (string, string, error) {
+	dir := filepath.Join(dataDir, "auth")
+	path := filepath.Join(dir, "session-secret")
+	if raw, err := os.ReadFile(path); err == nil {
+		if secret := strings.TrimSpace(string(raw)); len(secret) >= 32 {
+			return secret, path, nil
+		}
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", path, err
+	}
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", path, err
+	}
+	secret := hex.EncodeToString(buf)
+	if err := os.WriteFile(path, []byte(secret+"\n"), 0o600); err != nil {
+		return "", path, err
+	}
+	return secret, path, nil
+}
+
+func serveMTLS(app interface {
+	ServeTLS(net.Listener, *tls.Config) error
+}, addr, certFile, keyFile, clientCAFile string) error {
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return err
+	}
+	caPEM, err := os.ReadFile(clientCAFile)
+	if err != nil {
+		return err
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caPEM) {
+		return fmt.Errorf("no certificates found in -tls-client-ca file")
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	cfg := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		ClientCAs:    pool,
+		MinVersion:   tls.VersionTLS12,
+	}
+	return app.ServeTLS(ln, cfg)
+}
+
+// replicateCmd runs a WAL-shipping replica: schema from BCL config,
+// entries pulled from -primary (base URL of the primary's replication
+// endpoints, e.g. http://host:8089/v1/indexes/products/replication).
+// Token from LOOKUPX_REPLICATION_TOKEN. Async shipping, no consensus:
+// unshipped primary writes are lost on promotion.
+func replicateCmd(args []string) {
+	fs := flag.NewFlagSet("replicate", flag.ExitOnError)
+	configPath := fs.String("config", "config/lookupx.bcl", "BCL config path")
+	indexID := fs.String("index", "", "index id from config (required)")
+	primary := fs.String("primary", "", "primary replication base URL (required)")
+	dataDir := fs.String("data", "./data/replica", "replica data directory (WAL + state)")
+	name := fs.String("name", "replica-1", "replica name for ack/lag tracking")
+	once := fs.Bool("once", false, "sync once and exit")
+	interval := fs.Duration("interval", 2*time.Second, "poll interval")
+	allowPrivate := fs.Bool("allow-private", false, "allow private/loopback primary URL")
+	_ = fs.Parse(args)
+	if *indexID == "" || *primary == "" {
+		log.Fatal("replicate: -index and -primary are required")
+	}
+	token := os.Getenv("LOOKUPX_REPLICATION_TOKEN")
+	if token == "" {
+		log.Fatal("replicate: LOOKUPX_REPLICATION_TOKEN is required")
+	}
+	cfg, err := lookup.LoadBCLConfig(*configPath, nil)
+	if err != nil {
+		log.Fatalf("load BCL config: %v", err)
+	}
+	var ixCfg *lookup.Config
+	for i := range cfg.Indexes {
+		if strings.EqualFold(cfg.Indexes[i].ID, *indexID) {
+			c := cfg.Indexes[i].ToConfig()
+			ixCfg = &c
+			break
+		}
+	}
+	if ixCfg == nil {
+		log.Fatalf("replicate: index %q not in config", *indexID)
+	}
+	if err := os.MkdirAll(*dataDir, 0o700); err != nil {
+		log.Fatal(err)
+	}
+	ixCfg.EnableWAL = true
+	ixCfg.WALPath = filepath.Join(*dataDir, "wal.log")
+	ix, err := lookup.New(*ixCfg)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer ix.Close()
+	replica := &lookup.ReplicationReplica{
+		Index: ix, PrimaryURL: strings.TrimSuffix(*primary, "/"),
+		Token: token, Name: *name,
+		StatePath:    filepath.Join(*dataDir, "replication-state.json"),
+		AllowPrivate: *allowPrivate,
+	}
+	ctx := context.Background()
+	for {
+		n, err := replica.SyncOnce(ctx)
+		if err != nil {
+			log.Fatalf("replicate sync: %v", err)
+		}
+		st := replica.Status()
+		fmt.Printf("replicated=%d applied_seq=%d primary_seq=%d lag=%d term=%d role=%s\n",
+			n, st.AppliedSeq, st.PrimarySeq, st.Lag, st.Term, st.Role)
+		if *once {
+			return
+		}
+		time.Sleep(*interval)
+	}
+}
+
+func promoteCmd(args []string) {
+	fs := flag.NewFlagSet("promote", flag.ExitOnError)
+	state := fs.String("state", "./data/replica/replication-state.json", "replica state file")
+	_ = fs.Parse(args)
+	replica := &lookup.ReplicationReplica{StatePath: *state}
+	term, err := replica.Promote()
+	if err != nil {
+		log.Fatalf("promote: %v", err)
+	}
+	fmt.Printf("promoted term=%d role=primary state=%s\n", term, *state)
 }

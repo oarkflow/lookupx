@@ -39,7 +39,11 @@ const App = (() => {
       showAuthGate('Your admin session expired. Sign in again.');
     }
     const text = await res.text();
-    if (!res.ok) throw new Error(`${res.status} ${text}`);
+    if (!res.ok) {
+      let message = text;
+      try { const parsed = JSON.parse(text); message = (parsed.error && parsed.error.message) || parsed.error || text; } catch {}
+      throw new Error(`${res.status} ${message}`);
+    }
     try { return JSON.parse(text); } catch { return text; }
   }
 
@@ -56,8 +60,12 @@ const App = (() => {
     form.method = 'post';
     form.querySelector('h1').textContent = setup ? 'Set up LookupX admin' : 'LookupX admin';
     form.querySelector('p').textContent = setup
-      ? 'Create the first administrator account. This cannot be changed here later.'
+      ? 'Create the first administrator account. Enter the one-time setup token printed in the server log (or set via LOOKUPX_SETUP_TOKEN).'
       : 'Sign in to open the console.';
+    const tokenLabel = $('#auth-setup-token-label');
+    const tokenInput = $('#auth-setup-token');
+    if (tokenLabel) tokenLabel.hidden = !setup;
+    if (tokenInput) { tokenInput.hidden = !setup; tokenInput.disabled = !setup; tokenInput.required = setup; }
     $('#auth-password').autocomplete = setup ? 'new-password' : 'current-password';
     $('#auth-password').minLength = setup ? 12 : 1;
     form.querySelector('button[type="submit"]').textContent = setup ? 'Create admin account' : 'Sign in';
@@ -86,7 +94,7 @@ const App = (() => {
         if (password.length < 12) { error.textContent = 'Use a password with at least 12 characters.'; return; }
         endpoint = '/auth/setup';
         opts.headers['Content-Type'] = 'application/json';
-        opts.body = JSON.stringify({ username, password });
+        opts.body = JSON.stringify({ username, password, setup_token: ($('#auth-setup-token') || {}).value || '' });
       } else {
         const bytes = new TextEncoder().encode(`${username}:${password}`);
         const credentials = btoa(Array.from(bytes, byte => String.fromCharCode(byte)).join(''));
@@ -129,7 +137,7 @@ const App = (() => {
   }
 
   function escHtml(s) {
-    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
 
   function fmtNum(n) {
@@ -616,12 +624,12 @@ const App = (() => {
               </div>
               <div class="index-actions">
                 ${mi.partitioned
-                  ? `<button class="btn btn-primary" onclick="App.rebuildIndex('${escHtml(mi.id)}')">Rebuild</button>`
-                  : `<button class="btn btn-secondary" onclick="App.reloadIndex('${escHtml(mi.id)}')">Reload</button>
-                <button class="btn btn-secondary" onclick="App.freezeIndex('${escHtml(mi.id)}')">Freeze</button>
-                <button class="btn btn-secondary" onclick="App.persistIndex('${escHtml(mi.id)}')">Persist</button>`}
-                <button class="btn btn-secondary" onclick="App.toggleDetail('${escHtml(mi.id)}')">Details</button>
-                <button class="btn btn-danger" onclick="App.deleteIndex('${escHtml(mi.id)}')">Delete</button>
+                  ? `<button class="btn btn-primary" data-action="rebuildIndex" data-id="${escHtml(mi.id)}">Rebuild</button>`
+                  : `<button class="btn btn-secondary" data-action="reloadIndex" data-id="${escHtml(mi.id)}">Reload</button>
+                <button class="btn btn-secondary" data-action="freezeIndex" data-id="${escHtml(mi.id)}">Freeze</button>
+                <button class="btn btn-secondary" data-action="persistIndex" data-id="${escHtml(mi.id)}">Persist</button>`}
+                <button class="btn btn-secondary" data-action="toggleDetail" data-id="${escHtml(mi.id)}">Details</button>
+                <button class="btn btn-danger" data-action="deleteIndex" data-id="${escHtml(mi.id)}">Delete</button>
               </div>
             </div>
             <div class="index-stats">
@@ -763,24 +771,24 @@ const App = (() => {
             <div class="flex gap-2">
               <input id="doc-id-${id}" placeholder="doc id" class="w-32" />
               <input id="doc-json-${id}" placeholder='{"term":"foo"}' class="flex-1" />
-              <button class="btn btn-primary text-xs" onclick="App.upsertDoc('${id}')">Save</button>
+              <button class="btn btn-primary text-xs" data-action="upsertDoc" data-id="${escHtml(id)}">Save</button>
             </div>
           </div>
           <div>
             <div class="text-xs font-medium text-gray-400 mb-1">Delete Document</div>
             <div class="flex gap-2">
               <input id="del-doc-id-${id}" placeholder="doc id" class="flex-1" />
-              <button class="btn btn-danger text-xs" onclick="App.deleteDoc('${id}')">Delete</button>
+              <button class="btn btn-danger text-xs" data-action="deleteDoc" data-id="${escHtml(id)}">Delete</button>
             </div>
           </div>
         </div>
         <div>
           <div class="text-xs font-medium text-gray-400 mb-1">Maintenance (persisted indexes)</div>
           <div class="flex gap-2 flex-wrap">
-            <button class="btn btn-secondary text-xs" onclick="App.listGenerations('${id}')">Generations</button>
-            <button class="btn btn-secondary text-xs" onclick="App.validateIndex('${id}')">Validate</button>
-            <button class="btn btn-secondary text-xs" onclick="App.repairIndex('${id}')">Repair</button>
-            <button class="btn btn-secondary text-xs" onclick="App.compactIndex('${id}')">Compact (keep 2)</button>
+            <button class="btn btn-secondary text-xs" data-action="listGenerations" data-id="${escHtml(id)}">Generations</button>
+            <button class="btn btn-secondary text-xs" data-action="validateIndex" data-id="${escHtml(id)}">Validate</button>
+            <button class="btn btn-secondary text-xs" data-action="repairIndex" data-id="${escHtml(id)}">Repair</button>
+            <button class="btn btn-secondary text-xs" data-action="compactIndex" data-id="${escHtml(id)}">Compact (keep 2)</button>
           </div>
           <div id="maint-${id}" class="mt-2"></div>
         </div>
@@ -938,7 +946,7 @@ const App = (() => {
         <section class="source-picker" aria-label="Choose a data source">
           <div class="source-picker-heading"><strong>Data source</strong><span>Choose one to configure</span></div>
           <div class="source-options">${integrationSources.map(item => `
-            <button type="button" class="source-option${item.id === activeIntegrationSource ? ' active' : ''}" data-source="${item.id}" aria-pressed="${item.id === activeIntegrationSource}" onclick="App.chooseIntegrationSource('${item.id}')">
+            <button type="button" class="source-option${item.id === activeIntegrationSource ? ' active' : ''}" data-source="${item.id}" aria-pressed="${item.id === activeIntegrationSource}" data-action="chooseIntegrationSource" data-id="${escHtml(item.id)}">
               <span class="source-option-icon" aria-hidden="true">${item.icon}</span><span class="source-option-copy"><strong>${item.title}</strong><small>${item.detail}</small></span><span class="source-option-chevron" aria-hidden="true">›</span>
             </button>`).join('')}</div>
         </section>
@@ -1139,5 +1147,13 @@ const App = (() => {
     loadSQLQuery, loadSQLTable, loadJSONRecords, loadFile, chooseIntegrationSource,
   };
   for (const k of Object.keys(handlers)) handlers[k] = safe(handlers[k]);
+  // Delegated clicks for data-action buttons: IDs travel via dataset, never
+  // interpolated into inline JS strings (stored-XSS safe).
+  document.addEventListener('click', (event) => {
+    const el = event.target.closest('[data-action]');
+    if (!el) return;
+    const fn = handlers[el.dataset.action];
+    if (fn) fn(el.dataset.id);
+  });
   return handlers;
 })();

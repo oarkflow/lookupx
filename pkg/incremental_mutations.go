@@ -1,4 +1,4 @@
-package pkg
+package lookupx
 
 import (
 	"context"
@@ -18,6 +18,8 @@ type IncrementalCheckpoint struct {
 	LastSeq       uint64    `json:"last_seq"`
 	LastUpdatedAt time.Time `json:"last_updated_at"`
 	LastID        string    `json:"last_id,omitempty"`
+	// Binding ties the checkpoint to source/schema/index state.
+	Binding *CheckpointBinding `json:"binding,omitempty"`
 }
 
 type IncrementalCheckpointStore interface {
@@ -153,7 +155,24 @@ func (ix *Index) ApplyMutations(ctx context.Context, src MutationSource, opt Bul
 			opt.CheckpointEvery = 1000
 		}
 	}
+	binding := CheckpointBinding{SourceFingerprint: opt.SourceFingerprint, SchemaHash: SchemaHash(ix.cfg.Schema)}
 	if opt.Resume && opt.Checkpoint != nil {
+		if bound, ok := opt.Checkpoint.(BoundCheckpointStore); ok {
+			stored, exists, err := bound.LoadBinding(ctx, opt.Name)
+			if err != nil {
+				return st, err
+			}
+			if exists {
+				if err := stored.verifyAgainst(binding); err != nil {
+					return st, err
+				}
+				if opt.ExpectedBinding != nil {
+					if err := stored.verifyAgainst(*opt.ExpectedBinding); err != nil {
+						return st, err
+					}
+				}
+			}
+		}
 		if st.LastSeq, err = opt.Checkpoint.Load(ctx, opt.Name); err != nil {
 			return st, err
 		}
@@ -188,7 +207,7 @@ func (ix *Index) ApplyMutations(ctx context.Context, src MutationSource, opt Bul
 		if err := ix.Flush(); err != nil {
 			return err
 		}
-		if err := opt.Checkpoint.Save(ctx, opt.Name, st.LastSeq); err != nil {
+		if err := saveBoundCheckpoint(ctx, ix, opt, binding, st.LastSeq); err != nil {
 			return err
 		}
 		pending = 0

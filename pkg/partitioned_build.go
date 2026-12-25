@@ -1,4 +1,4 @@
-package pkg
+package lookupx
 
 import (
 	"context"
@@ -10,8 +10,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -580,8 +582,98 @@ var ErrPartitionedSearchUnsupported = errors.New("partitioned persistent search 
 
 // Partition decoding materializes an Index in heap memory. Share a process-wide
 // cap across requests so concurrent HTTP searches cannot multiply the per-call
-// worker count into an unbounded number of decoded indexes.
-var partitionSearchSlots = make(chan struct{}, 2)
+// worker count into an unbounded number of decoded indexes. The cap scales
+// with cores (the old fixed 2 starved multi-core hosts) and is configurable
+// via SetPartitionSearchConcurrency for memory-constrained deployments.
+type dynamicSem struct {
+	mu    sync.Mutex
+	cond  *sync.Cond
+	limit int
+	inUse int
+}
+
+func newDynamicSem(limit int) *dynamicSem {
+	s := &dynamicSem{limit: limit}
+	s.cond = sync.NewCond(&s.mu)
+	return s
+}
+
+func defaultPartitionConcurrency() int {
+	n := runtime.GOMAXPROCS(0)
+	if n < 2 {
+		n = 2
+	}
+	if n > 32 {
+		n = 32
+	}
+	return n
+}
+
+var partitionSearchSem = newDynamicSem(defaultPartitionConcurrency())
+
+// SetPartitionSearchConcurrency sets the process-wide partition search cap.
+func SetPartitionSearchConcurrency(n int) {
+	if n < 1 {
+		n = 1
+	}
+	partitionSearchSem.mu.Lock()
+	partitionSearchSem.limit = n
+	partitionSearchSem.cond.Broadcast()
+	partitionSearchSem.mu.Unlock()
+}
+
+// PartitionSearchConcurrency reports the current cap.
+func PartitionSearchConcurrency() int {
+	partitionSearchSem.mu.Lock()
+	defer partitionSearchSem.mu.Unlock()
+	return partitionSearchSem.limit
+}
+
+func acquirePartitionSlot(ctx context.Context) (func(), error) {
+	s := partitionSearchSem
+	// Fast path + ctx-aware wait via goroutine-free polling on cond with
+	// a deadline watcher: cond has no ctx support, so wake periodically.
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			s.mu.Lock()
+			s.cond.Broadcast()
+			s.mu.Unlock()
+		case <-done:
+		}
+	}()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for s.inUse >= s.limit {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		s.cond.Wait()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.inUse++
+	return func() {
+		s.mu.Lock()
+		s.inUse--
+		s.cond.Signal()
+		s.mu.Unlock()
+	}, nil
+}
+
+// SearchPartitionedWithDeadline is SearchPartitionedPersistentResult with a
+// per-query deadline applied to partition fan-out.
+func SearchPartitionedWithDeadline(ctx context.Context, timeout time.Duration, store PersistentStore, manifests []PersistentManifest, cfg Config, req SearchRequest, dst []Hit) (Result, error) {
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	return SearchPartitionedPersistentResult(ctx, store, manifests, cfg, req, dst)
+}
 
 func SearchPartitionedPersistent(ctx context.Context, store PersistentStore, manifests []PersistentManifest, cfg Config, req SearchRequest, dst []Hit) ([]Hit, error) {
 	result, err := SearchPartitionedPersistentResult(ctx, store, manifests, cfg, req, dst)

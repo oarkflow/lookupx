@@ -1,4 +1,4 @@
-package pkg
+package lookupx
 
 import (
 	"encoding/binary"
@@ -17,13 +17,19 @@ func (c mappedStringColumn) at(id DocID) string {
 		return ""
 	}
 	pos := uint64(c.offsets[id])
+	if pos+8 > uint64(len(c.data)) {
+		return "" // corrupt offset: never panic on stored data
+	}
 	n := binary.LittleEndian.Uint64(c.data[pos : pos+8])
 	pos += 8
 	if n&(1<<63) != 0 {
 		pos = n &^ (1 << 63)
+		if pos < 8 || pos > uint64(len(c.data)) {
+			return ""
+		}
 		n = binary.LittleEndian.Uint64(c.data[pos-8 : pos])
 	}
-	if n == 0 {
+	if n == 0 || pos+n > uint64(len(c.data)) {
 		return ""
 	}
 	return unsafe.String(&c.data[pos], int(n))

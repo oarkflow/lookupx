@@ -11,6 +11,8 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -31,11 +33,16 @@ type query struct {
 	Limit  int               `json:"limit"`
 }
 type qresult struct {
-	Name            string  `json:"name"`
-	AvgClientNanos  int64   `json:"avg_client_nanos"`
-	AvgServerTookMS float64 `json:"avg_server_took_ms"`
-	Hits            int     `json:"hits"`
-	Loops           int     `json:"loops"`
+	Name            string   `json:"name"`
+	AvgNanos        int64    `json:"avg_nanos"`
+	AvgClientNanos  int64    `json:"avg_client_nanos"`
+	P50Nanos        int64    `json:"p50_nanos"`
+	P95Nanos        int64    `json:"p95_nanos"`
+	P99Nanos        int64    `json:"p99_nanos"`
+	AvgServerTookMS float64  `json:"avg_server_took_ms"`
+	Hits            int      `json:"hits"`
+	TopIDs          []string `json:"top_ids,omitempty"`
+	Loops           int      `json:"loops"`
 }
 type result struct {
 	Engine          string    `json:"engine"`
@@ -103,11 +110,11 @@ func main() {
 	for _, f := range fields {
 		typ := "keyword"
 		switch f {
-		case "event_dos":
+		case "event_date", "published_at":
 			typ = "date"
-		case "work_item_id", "charge_amount":
+		case "owner_id", "price", "price_amount":
 			typ = "long"
-		case "client_proc_desc":
+		case "title", "body", "description":
 			typ = "text"
 		}
 		props[f] = map[string]any{"type": typ}
@@ -147,6 +154,12 @@ func main() {
 		action, _ := json.Marshal(map[string]any{"index": map[string]string{"_index": *index, "_id": r.ID}})
 		docFields := map[string]any{"id": r.ID, "__composite": strings.Join(comp, "\x1f")}
 		for k, v := range r.Fields {
+			if k == "price" || k == "price_amount" || k == "owner_id" {
+				if n, err := strconv.ParseFloat(v, 64); err == nil {
+					docFields[k] = n
+					continue
+				}
+			}
 			docFields[k] = v
 		}
 		doc, _ := json.Marshal(docFields)
@@ -220,25 +233,46 @@ func main() {
 		if q.Type == "page" {
 			offset = q.Offset
 		}
-		body, _ := json.Marshal(map[string]any{"size": limit, "from": offset, "track_total_hits": false, "query": queryDSL})
+		body, _ := json.Marshal(map[string]any{"size": limit, "from": offset, "track_total_hits": true, "query": queryDSL})
 		for i := 0; i < warmupLoops; i++ {
 			do("POST", "/"+*index+"/_search", body, "application/json")
 		}
 		var hits int
+		var topIDs []string
 		var serverTookMS int64
-		started := time.Now()
+		durs := make([]int64, *loops)
 		for i := 0; i < *loops; i++ {
 			var response struct {
 				Took int64 `json:"took"`
 				Hits struct {
-					Hits []json.RawMessage `json:"hits"`
+					Hits []struct {
+						ID string `json:"_id"`
+					} `json:"hits"`
 				} `json:"hits"`
 			}
+			t0 := time.Now()
 			check(json.Unmarshal(do("POST", "/"+*index+"/_search", body, "application/json"), &response))
+			durs[i] = time.Since(t0).Nanoseconds()
 			hits = len(response.Hits.Hits)
+			topIDs = topIDs[:0]
+			for _, h := range response.Hits.Hits {
+				topIDs = append(topIDs, h.ID)
+			}
 			serverTookMS += response.Took
 		}
-		qr = append(qr, qresult{Name: q.Name, AvgClientNanos: time.Since(started).Nanoseconds() / int64(*loops), AvgServerTookMS: float64(serverTookMS) / float64(*loops), Hits: hits, Loops: *loops})
+		sort.Slice(durs, func(a, b int) bool { return durs[a] < durs[b] })
+		var sum int64
+		for _, d := range durs {
+			sum += d
+		}
+		pct := func(p float64) int64 {
+			if len(durs) == 0 {
+				return 0
+			}
+			return durs[int(p*float64(len(durs)-1))]
+		}
+		avg := sum / int64(max(*loops, 1))
+		qr = append(qr, qresult{Name: q.Name, AvgNanos: avg, AvgClientNanos: avg, P50Nanos: pct(0.50), P95Nanos: pct(0.95), P99Nanos: pct(0.99), AvgServerTookMS: float64(serverTookMS) / float64(max(*loops, 1)), Hits: hits, TopIDs: append([]string(nil), topIDs...), Loops: *loops})
 	}
 	out := result{Engine: "elasticsearch", Rows: rows, IndexNanos: indexNanos, IndexRowsPerSec: float64(rows) / (float64(indexNanos) / 1e9), StoreBytes: storeBytes, HeapUsedBytes: heapUsed, WarmupLoops: warmupLoops, Queries: qr}
 	enc := json.NewEncoder(os.Stdout)

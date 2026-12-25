@@ -1,24 +1,15 @@
-# Reusable BCL config example
+# BCL reuse example
 
-This example demonstrates and checks BCL reuse patterns used by LookupX:
+Shows BCL configuration reuse: a `const` bound from the environment,
+`column_set` / `schema_field_set` / `index_defaults` / `bulk_settings`
+blocks spread into datasource and index blocks with `&block.name`, so a
+shared mapping is written once.
 
-- Bare constant references, such as `dsn MYSQL_DSN`.
-- Named block spreads for datasource columns, index defaults, schema fields,
-  lookup rules, and bulk settings.
-- Local datasource columns and index fields alongside shared blocks.
-- Local bulk options alongside a shared batch size.
-
-Run from the repository root:
-
-```sh
-MYSQL_DSN='user:pass@tcp(localhost:3306)/lookupx?parseTime=true&loc=UTC' go run ./examples/bcl-reuse
+```bash
+go run ./examples/bcl-reuse
 ```
 
-To check the full LookupX config with the same assertions:
-
-```sh
-MYSQL_DSN='user:pass@tcp(localhost:3306)/lookupx?parseTime=true&loc=UTC' go run ./examples/bcl-reuse config/lookupx.bcl
-```
-
-The checker parses BCL and validates resolved values; it does not connect to
-MySQL.
+The program parses `config.bcl` next to it and prints the resolved
+datasources and indexes. It does not connect to a database; set
+`DATABASE_URL` in the environment to see the DSN interpolation resolve
+(the value itself is not printed).

@@ -1,4 +1,4 @@
-package pkg
+package lookupx
 
 import (
 	"context"
@@ -138,12 +138,12 @@ func TestHTTPKeysetPaginationCanSkipTotal(t *testing.T) {
 
 func TestDateOnlyRangeBoundsMatchTimeField(t *testing.T) {
 	ix, err := New(Config{Schema: Schema{Fields: map[string]FieldOptions{
-		"event_dos": {Kind: FieldTime, Sortable: true},
+		"event_date": {Kind: FieldTime, Sortable: true},
 	}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	fid := ix.FieldID("event_dos")
+	fid := ix.FieldID("event_date")
 	var records []SourceRecord
 	for i, value := range []string{"2024-12-31", "2025-01-01", "2025-01-15", "2025-02-01"} {
 		day, err := time.Parse("2006-01-02", value)
@@ -158,7 +158,7 @@ func TestDateOnlyRangeBoundsMatchTimeField(t *testing.T) {
 	if _, err := ix.IndexFrom(context.Background(), SliceSource{Records: records}, BulkOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	res := ix.Search(SearchRequest{Query: Range{Field: "event_dos", GTE: "2025-01-01", LTE: "2025-01-31"}, Limit: 10})
+	res := ix.Search(SearchRequest{Query: Range{Field: "event_date", GTE: "2025-01-01", LTE: "2025-01-31"}, Limit: 10})
 	if res.Total != 2 {
 		t.Fatalf("date range total=%d, want 2", res.Total)
 	}

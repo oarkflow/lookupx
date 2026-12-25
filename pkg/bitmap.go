@@ -1,4 +1,4 @@
-package pkg
+package lookupx
 
 import (
 	"math/bits"
@@ -452,4 +452,57 @@ func minInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+// CloneInto copies b into dst reusing dst's backing arrays, avoiding
+// the two allocations Clone makes per call. Partition serving clones
+// candidate bitmaps per query; pooling dst + CloneInto removes those
+// allocations from the hot path. Returns dst.
+func (b *Bitmap) CloneInto(dst *Bitmap) *Bitmap {
+	if dst == nil {
+		dst = NewBitmap()
+	}
+	if b == nil {
+		dst.words = dst.words[:0]
+		dst.sparse = dst.sparse[:0]
+		return dst
+	}
+	dst.words = append(dst.words[:0], b.words...)
+	dst.sparse = append(dst.sparse[:0], b.sparse...)
+	return dst
+}
+
+// EachRange visits set IDs in [lo, hi) without scanning outside the
+// range. Dense bitmaps start/end at the covering words; sparse
+// postings binary-search the start.
+func (b *Bitmap) EachRange(lo, hi DocID, fn func(DocID) bool) {
+	if b == nil || lo >= hi {
+		return
+	}
+	if !b.isDense() {
+		i := sort.Search(len(b.sparse), func(i int) bool { return b.sparse[i] >= lo })
+		for ; i < len(b.sparse) && b.sparse[i] < hi; i++ {
+			if !fn(b.sparse[i]) {
+				return
+			}
+		}
+		return
+	}
+	wLo, wHi := int(lo>>6), int((hi-1)>>6)
+	for wi := wLo; wi <= wHi && wi < len(b.words); wi++ {
+		w := b.words[wi]
+		if wi == wLo && lo&63 != 0 {
+			w &= ^uint64(0) << (lo & 63)
+		}
+		if wi == wHi && hi&63 != 0 {
+			w &= (uint64(1) << (hi & 63)) - 1
+		}
+		for w != 0 {
+			id := DocID(wi*64 + bits.TrailingZeros64(w))
+			if !fn(id) {
+				return
+			}
+			w &= w - 1
+		}
+	}
 }

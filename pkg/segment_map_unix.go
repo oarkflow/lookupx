@@ -1,6 +1,6 @@
 //go:build unix
 
-package pkg
+package lookupx
 
 import (
 	"golang.org/x/sys/unix"
@@ -28,4 +28,20 @@ func mapSegmentFile(path string) ([]byte, func() error, error) {
 	}
 	_ = unix.Madvise(data, unix.MADV_RANDOM)
 	return data, func() error { return unix.Munmap(data) }, nil
+}
+
+// acquireFileLock takes a non-blocking exclusive flock; ErrLocked if held.
+func acquireFileLock(path string) (func() error, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		_ = f.Close()
+		return nil, ErrLocked
+	}
+	return func() error {
+		_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
+		return f.Close()
+	}, nil
 }

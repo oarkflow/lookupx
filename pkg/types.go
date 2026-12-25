@@ -1,6 +1,9 @@
-package pkg
+package lookupx
 
-import "time"
+import (
+	"errors"
+	"time"
+)
 
 type DocID uint64
 
@@ -14,6 +17,16 @@ const (
 	FieldBool
 	FieldTime
 	FieldVector
+	FieldGeo
+)
+
+// Sentinel errors returned by SearchE, Validate and document validation.
+// Callers should match them with errors.Is.
+var (
+	ErrUnknownField    = errors.New("lookupx: unknown field")
+	ErrUnknownAnalyzer = errors.New("lookupx: unknown analyzer")
+	ErrInvalidQuery    = errors.New("lookupx: invalid query")
+	ErrInvalidDocument = errors.New("lookupx: invalid document")
 )
 
 type FieldOptions struct {
@@ -48,12 +61,24 @@ type FieldOptions struct {
 	// MinPrefix/MaxPrefix bound prefix-index expansion. For large keyword
 	// fields, use MinPrefix=3 to avoid huge low-selectivity prefixes like
 	// "9" and "99". MaxPrefix<=0 means full length.
-	MinPrefix int     `json:"min_prefix,omitempty"`
-	MaxPrefix int     `json:"max_prefix,omitempty"`
-	TTLField  bool    `json:"ttl_field"`
-	Analyzer  string  `json:"analyzer,omitempty"`
-	Boost     float64 `json:"boost,omitempty"`
-	Dim       int     `json:"dim,omitempty"`
+	MinPrefix int    `json:"min_prefix,omitempty"`
+	MaxPrefix int    `json:"max_prefix,omitempty"`
+	TTLField  bool   `json:"ttl_field"`
+	Analyzer  string `json:"analyzer,omitempty"`
+	// SearchAnalyzer overrides Analyzer at query time when set.
+	SearchAnalyzer string `json:"search_analyzer,omitempty"`
+	// Normalize selects an explicit value normalizer: email, phone, domain,
+	// url or ip. Empty means none; field names never imply a normalizer.
+	Normalize string `json:"normalize,omitempty"`
+	// Synonyms maps a term to same-position expansions applied at query time
+	// for this field only.
+	Synonyms map[string][]string `json:"synonyms,omitempty"`
+	// BM25K1/BM25B override Config BM25 parameters for this field. Nil uses
+	// the config value (defaults k1=1.2, b=0.75).
+	BM25K1 *float64 `json:"bm25_k1,omitempty"`
+	BM25B  *float64 `json:"bm25_b,omitempty"`
+	Boost  float64  `json:"boost,omitempty"`
+	Dim    int      `json:"dim,omitempty"`
 	// Vector index tuning. Zero values use production-safe defaults.
 	VectorM              int    `json:"vector_m,omitempty"`
 	VectorEFConstruction int    `json:"vector_ef_construction,omitempty"`
@@ -91,10 +116,12 @@ func (c StaticClock) Unix() int64     { return c.Now().Unix() }
 func (c StaticClock) UnixNano() int64 { return c.Now().UnixNano() }
 
 type Config struct {
-	Schema         Schema        `json:"schema"`
-	LookupRules    []LookupRule  `json:"lookup_rules,omitempty"`
-	WALPath        string        `json:"wal_path"`
-	SnapshotPath   string        `json:"snapshot_path"`
+	Schema       Schema       `json:"schema"`
+	LookupRules  []LookupRule `json:"lookup_rules,omitempty"`
+	WALPath      string       `json:"wal_path"`
+	SnapshotPath string       `json:"snapshot_path"`
+	// AutoFlushEvery, when > 0 and a WAL is configured, fsyncs the WAL on
+	// this interval from a background goroutine stopped by Close.
 	AutoFlushEvery time.Duration `json:"auto_flush_every"`
 	EnableWAL      bool          `json:"enable_wal"`
 	APIKeys        []string      `json:"api_keys,omitempty"`
@@ -110,6 +137,14 @@ type Config struct {
 	// StrictRecovery makes WAL replay fail on malformed/corrupt records instead
 	// of skipping them. Enable it for production recovery validation.
 	StrictRecovery bool `json:"strict_recovery,omitempty"`
+	// Durability selects off|batch|sync (see DurabilityMode). Empty means:
+	// batch (strict recovery) when a WAL is configured, off otherwise.
+	// Set DurabilityOff explicitly for rebuildable indexes that want the
+	// old non-strict recovery behavior.
+	Durability DurabilityMode `json:"durability,omitempty"`
+	// AllowLegacySnapshot permits LoadSnapshot to read pre-envelope JSON
+	// snapshots without a checksum. Migration only; default false.
+	AllowLegacySnapshot bool `json:"allow_legacy_snapshot,omitempty"`
 	// MaxRequestBytes limits JSON request bodies served by Server. Zero uses a
 	// conservative default.
 	MaxRequestBytes int64 `json:"max_request_bytes,omitempty"`
@@ -126,6 +161,12 @@ type Config struct {
 	InitialCapacity int   `json:"initial_capacity,omitempty"`
 	Clock           Clock `json:"-"`
 	CollectTook     bool  `json:"collect_took,omitempty"`
+	// BM25K1/BM25B are the default BM25 parameters. Nil means k1=1.2, b=0.75.
+	BM25K1 *float64 `json:"bm25_k1,omitempty"`
+	BM25B  *float64 `json:"bm25_b,omitempty"`
+	// Compounds registers compound-key field sets indexed on every Upsert,
+	// e.g. [][]string{{"tenant","status"}} for Compound queries.
+	Compounds [][]string `json:"compounds,omitempty"`
 }
 
 // LookupRule maps a request parameter to a normal schema field filter.
@@ -156,43 +197,109 @@ type Stats struct {
 	VectorTombstones int   `json:"vector_tombstones"`
 	Segments         int   `json:"segments"`
 	Shards           int   `json:"shards"`
+	Closed           bool  `json:"closed,omitempty"`
+	ReadOnly         bool  `json:"read_only,omitempty"`
 }
 
 type Hit struct {
 	// ID is retained for in-process callers; JSON search and lookup responses
 	// use DocID as their result identifier to avoid sending both values.
-	ID          string   `json:"-"`
-	DocID       DocID    `json:"doc_id"`
-	Score       float64  `json:"score"`
-	Doc         Document `json:"doc,omitempty"`
-	Fields      []string `json:"fields,omitempty"`
-	Explanation string   `json:"explanation,omitempty"`
+	ID          string      `json:"-"`
+	DocID       DocID       `json:"doc_id"`
+	Score       float64     `json:"score"`
+	Doc         Document    `json:"doc,omitempty"`
+	Fields      []string    `json:"fields,omitempty"`
+	Explanation string      `json:"explanation,omitempty"`
+	Highlights  []Highlight `json:"highlights,omitempty"`
 }
 
 type FacetBucket struct {
 	Value string `json:"value"`
 	Count int    `json:"count"`
+	// Numeric is set for numeric/date aggregation buckets.
+	Numeric *float64 `json:"numeric,omitempty"`
+}
+
+// FacetOptions bounds and orders a terms facet.
+type FacetOptions struct {
+	Size        int    `json:"size,omitempty"` // max buckets; 0 = all
+	MinDocCount int    `json:"min_doc_count,omitempty"`
+	Order       string `json:"order,omitempty"`   // count_desc (default), count_asc, key_asc, key_desc
+	Missing     bool   `json:"missing,omitempty"` // include a "_missing" bucket
+}
+
+// AggRange is one [From,To) bucket for range aggregations. Nil = unbounded.
+type AggRange struct {
+	From *float64 `json:"from,omitempty"`
+	To   *float64 `json:"to,omitempty"`
+	Key  string   `json:"key,omitempty"`
+}
+
+// AggRequest is one aggregation over the matching document set.
+// Type: terms, range, histogram, date_histogram, stats, cardinality.
+type AggRequest struct {
+	Name        string     `json:"name,omitempty"` // defaults to Field
+	Field       string     `json:"field"`
+	Type        string     `json:"type"`
+	Size        int        `json:"size,omitempty"`
+	MinDocCount int        `json:"min_doc_count,omitempty"`
+	Order       string     `json:"order,omitempty"`
+	Interval    float64    `json:"interval,omitempty"` // histogram width / date_histogram seconds
+	Ranges      []AggRange `json:"ranges,omitempty"`
+}
+
+type AggStats struct {
+	Count int     `json:"count"`
+	Min   float64 `json:"min"`
+	Max   float64 `json:"max"`
+	Sum   float64 `json:"sum"`
+	Avg   float64 `json:"avg"`
+}
+
+type AggResult struct {
+	Buckets     []FacetBucket `json:"buckets,omitempty"`
+	Stats       *AggStats     `json:"stats,omitempty"`
+	Cardinality int           `json:"cardinality,omitempty"`
+}
+
+// HighlightOptions controls SearchRequest highlighting.
+type HighlightOptions struct {
+	Fields       []string `json:"fields,omitempty"`
+	FragmentSize int      `json:"fragment_size,omitempty"`
+	MaxFragments int      `json:"max_fragments,omitempty"`
 }
 
 type SortField struct {
-	Field   string `json:"field"`
-	Desc    bool   `json:"desc,omitempty"`
-	Missing string `json:"missing,omitempty"` // first or last
+	Field   string  `json:"field"` // field name, "_score", or a geo field with Lat/Lon set
+	Desc    bool    `json:"desc,omitempty"`
+	Missing string  `json:"missing,omitempty"` // first or last (independent of Desc)
+	Mode    string  `json:"mode,omitempty"`    // multi-value: min (default) or max
+	Lat     float64 `json:"lat,omitempty"`     // geo sort origin
+	Lon     float64 `json:"lon,omitempty"`
 }
 
 type Result struct {
-	Total      int                      `json:"total"`
-	Hits       []Hit                    `json:"hits"`
-	Facets     map[string][]FacetBucket `json:"facets,omitempty"`
-	Took       int64                    `json:"took_ns"`
-	TraceID    string                   `json:"trace_id,omitempty"`
-	Profile    []ProfileEvent           `json:"profile,omitempty"`
-	NextCursor string                   `json:"next_cursor,omitempty"`
+	Total        int                      `json:"total"`
+	Hits         []Hit                    `json:"hits"`
+	Facets       map[string][]FacetBucket `json:"facets,omitempty"`
+	Took         int64                    `json:"took_ns"`
+	TraceID      string                   `json:"trace_id,omitempty"`
+	Profile      []ProfileEvent           `json:"profile,omitempty"`
+	NextCursor   string                   `json:"next_cursor,omitempty"`
+	Aggregations map[string]AggResult     `json:"aggregations,omitempty"`
+	// Aggregations2 holds structured extended aggregations when requested.
+	Aggregations2 map[string]AggResult2 `json:"aggregations2,omitempty"`
+	// NextSearchAfter is an opaque cursor for SearchRequest.SearchAfter.
+	NextSearchAfter string `json:"next_search_after,omitempty"`
+	// CollapsedTotal is the number of collapse groups when collapsing.
+	CollapsedTotal int `json:"collapsed_total,omitempty"`
 }
 
 type AnalyzeToken struct {
 	Term     string `json:"term"`
 	Position int    `json:"position"`
+	Start    int    `json:"start,omitempty"` // byte offset in the analyzed text
+	End      int    `json:"end,omitempty"`
 }
 
 type ProfileEvent struct {

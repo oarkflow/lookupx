@@ -1,4 +1,4 @@
-package pkg
+package lookupx
 
 import (
 	"sync"
@@ -24,15 +24,16 @@ func (c *QueryPlanCache) Get(key string) (Query, bool) {
 	return q, ok
 }
 func (c *QueryPlanCache) Put(key string, q Query) {
-	if c == nil || key == "" || q == nil {
+	if c == nil || key == "" || q == nil || len(key) > 8192 {
 		return
 	}
 	c.mu.Lock()
 	if _, ok := c.plans[key]; !ok {
 		c.order = append(c.order, key)
-		if len(c.order) > c.max {
+		for len(c.order) > c.max {
 			old := c.order[0]
-			c.order = c.order[1:]
+			copy(c.order, c.order[1:])
+			c.order = c.order[:len(c.order)-1]
 			delete(c.plans, old)
 		}
 	}

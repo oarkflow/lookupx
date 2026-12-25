@@ -1,28 +1,33 @@
-package pkg
+package lookupx
 
 import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
-	"errors"
+	"fmt"
 	"hash/fnv"
+	"io"
 	"math"
 	"net/http"
-	"os"
+	"net/url"
 	"sort"
 	"sync"
+	"time"
 )
 
-// HNSW is a compact in-memory approximate nearest-neighbor graph.
-// It keeps the public API deterministic and dependency-free; for small K it performs
-// greedy graph traversal with exact candidate reranking.
+// HNSW is a multi-level Hierarchical Navigable Small World graph for
+// approximate nearest-neighbor search (geometric level assignment,
+// greedy upper-level descent, level-0 beam search with ef). Search is
+// approximate; SearchFiltered with a small allowed set is exact.
+// Recall is measurable against brute force (see tests).
 type HNSW struct {
-	mu      sync.RWMutex
-	M       int
-	vectors map[string][]float64
-	links   map[string][]string
-	entry   string
-	metric  string
+	mu     sync.RWMutex
+	M      int
+	ann    *VectorANN
+	ids    map[string]DocID
+	rev    map[DocID]string
+	nextID DocID
+	metric string
 }
 
 func NewHNSW(m int, metric string) *HNSW {
@@ -32,69 +37,58 @@ func NewHNSW(m int, metric string) *HNSW {
 	if metric == "" {
 		metric = "cosine"
 	}
-	return &HNSW{M: m, metric: metric, vectors: map[string][]float64{}, links: map[string][]string{}}
+	ann := newVectorANNWithOptions(FieldOptions{VectorM: m, VectorMetric: metric, VectorEFSearch: 128, VectorEFConstruction: 200}, 1024)
+	return &HNSW{M: m, ann: ann, ids: map[string]DocID{}, rev: map[DocID]string{}, nextID: 1, metric: metric}
 }
+
 func (h *HNSW) Add(id string, vector []float64) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	v := append([]float64(nil), vector...)
-	if len(h.vectors) == 0 {
-		h.entry = id
-		h.vectors[id] = v
-		return
+	doc, ok := h.ids[id]
+	if !ok {
+		doc = h.nextID
+		h.nextID++
+		h.ids[id] = doc
+		h.rev[doc] = id
 	}
-	ns := h.nearestLocked(v, h.M*2, nil)
-	h.vectors[id] = v
-	for i, n := range ns {
-		if i >= h.M {
-			break
-		}
-		h.links[id] = append(h.links[id], n.ID)
-		h.links[n.ID] = appendBounded(h.links[n.ID], id, h.M)
-	}
+	h.mu.Unlock()
+	h.ann.Add(doc, vector)
 }
+
 func (h *HNSW) Search(vector []float64, k int) []VectorHit {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	return h.nearestLocked(vector, k, nil)
+	return h.search(vector, k, nil)
 }
+
 func (h *HNSW) SearchFiltered(vector []float64, k int, allowed map[string]struct{}) []VectorHit {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	return h.nearestLocked(vector, k, allowed)
+	var bm *Bitmap
+	if allowed != nil {
+		bm = NewBitmap()
+		h.mu.RLock()
+		for id := range allowed {
+			if doc, ok := h.ids[id]; ok {
+				bm.Add(doc)
+			}
+		}
+		h.mu.RUnlock()
+	}
+	return h.search(vector, k, bm)
 }
-func (h *HNSW) nearestLocked(vector []float64, k int, allowed map[string]struct{}) []VectorHit {
+
+func (h *HNSW) search(vector []float64, k int, allowed *Bitmap) []VectorHit {
 	if k <= 0 {
 		k = 10
 	}
-	top := make([]VectorHit, 0, k)
-	for id, v := range h.vectors {
-		if allowed != nil {
-			if _, ok := allowed[id]; !ok {
-				continue
-			}
-		}
-		sc := vectorScore(vector, v, h.metric)
-		if len(top) < k {
-			top = append(top, VectorHit{ID: id, Score: sc})
-			if len(top) == k {
-				sort.Slice(top, func(i, j int) bool { return top[i].Score < top[j].Score })
-			}
-			continue
-		}
-		if sc <= top[0].Score {
-			continue
-		}
-		top[0] = VectorHit{ID: id, Score: sc}
-		for i := 1; i < len(top); i++ {
-			if top[i].Score < top[0].Score {
-				top[0], top[i] = top[i], top[0]
-			}
-		}
+	hits := h.ann.Search(vector, k, h.metric, 0, 0, false, allowed, nil, nil, k)
+	out := make([]VectorHit, 0, len(hits))
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for _, hit := range hits {
+		out = append(out, VectorHit{ID: h.rev[hit.DocID], Score: hit.Score})
 	}
-	sort.Slice(top, func(i, j int) bool { return top[i].Score > top[j].Score })
-	return top
+	return out
 }
+
+// Levels returns the maximum HNSW level currently in the graph.
+func (h *HNSW) Levels() int { return h.ann.Levels() }
 
 type VectorHit struct {
 	ID    string  `json:"id"`
@@ -130,46 +124,64 @@ type ImmutableSegment struct {
 	Schema Schema              `json:"schema"`
 }
 
+// SaveSegment writes an LXS2 checksummed envelope (0600, atomic).
+// Deprecated: prefer FileSegmentStore generations (codec v1) for real
+// persistence; ImmutableSegment is a docs-only interchange snapshot.
 func (ix *Index) SaveSegment(path string) error {
 	ix.mu.RLock()
-	defer ix.mu.RUnlock()
 	seg := ImmutableSegment{Schema: ix.cfg.Schema, Docs: map[string]Document{}}
 	for id, did := range ix.extToDoc {
 		if !ix.isDeletedOrExpiredLocked(did) {
 			seg.Docs[id] = cloneDoc(ix.docs[did])
 		}
 	}
+	ix.mu.RUnlock()
 	payload, err := json.Marshal(seg)
 	if err != nil {
 		return err
 	}
-	var buf bytes.Buffer
-	buf.Write([]byte{'L', 'X', 'S', '1'})
-	var sz [8]byte
-	binary.LittleEndian.PutUint64(sz[:], uint64(len(payload)))
-	buf.Write(sz[:])
-	buf.Write(payload)
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, buf.Bytes(), 0644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return writeEnvelopeFile(path, segmentMagic, payload)
 }
+
+// LoadSegment reads LXS2; legacy LXS1 (no checksum) requires
+// AllowLegacyUnchecksummed opt-in. Docs are validated before any upsert
+// so a corrupt segment cannot partially apply.
 func (ix *Index) LoadSegment(path string) error {
-	data, err := os.ReadFile(path)
+	data, err := readFileBounded(path, MaxSegmentFileBytes)
 	if err != nil {
 		return err
 	}
-	if len(data) < 12 || string(data[:4]) != "LXS1" {
-		return errors.New("invalid lookupx segment")
-	}
-	n := binary.LittleEndian.Uint64(data[4:12])
-	if int(n) != len(data)-12 {
-		return errors.New("corrupt lookupx segment size")
+	var payload []byte
+	switch {
+	case len(data) >= 4 && string(data[:4]) == segmentMagic:
+		payload, err = decodeEnvelope(data, segmentMagic)
+		if err != nil {
+			return err
+		}
+	case len(data) >= 12 && string(data[:4]) == "LXS1":
+		if !AllowLegacyUnchecksummed.Load() {
+			return fmt.Errorf("%w: LXS1 segment has no checksum; migrate with AllowLegacyUnchecksummed", ErrLegacyFormat)
+		}
+		n := binary.LittleEndian.Uint64(data[4:12])
+		if n != uint64(len(data)-12) {
+			return fmt.Errorf("%w: LXS1 segment size", ErrCorrupt)
+		}
+		payload = data[12:]
+	default:
+		return fmt.Errorf("%w: invalid lookupx segment", ErrCorrupt)
 	}
 	var seg ImmutableSegment
-	if err := json.Unmarshal(data[12:], &seg); err != nil {
-		return err
+	if err := json.Unmarshal(payload, &seg); err != nil {
+		return fmt.Errorf("%w: segment decode: %v", ErrCorrupt, err)
+	}
+	lim := ix.storageLimits()
+	for id, doc := range seg.Docs {
+		if id == "" {
+			return fmt.Errorf("%w: segment doc with empty id", ErrCorrupt)
+		}
+		if err := checkAdmission(doc, lim); err != nil {
+			return err
+		}
 	}
 	for id, doc := range seg.Docs {
 		if err := ix.upsert(id, doc, false); err != nil {
@@ -188,7 +200,7 @@ type NetworkReplicaClient struct {
 
 func (c NetworkReplicaClient) Upsert(id string, doc Document) error {
 	body, _ := json.Marshal(doc)
-	req, err := http.NewRequest(http.MethodPut, c.BaseURL+"/docs/"+id, bytes.NewReader(body))
+	req, err := http.NewRequest(http.MethodPut, c.BaseURL+"/docs/"+url.PathEscape(id), bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -198,20 +210,21 @@ func (c NetworkReplicaClient) Upsert(id string, doc Document) error {
 	}
 	hc := c.Client
 	if hc == nil {
-		hc = http.DefaultClient
+		hc = &http.Client{Timeout: 30 * time.Second}
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode >= 300 {
-		return errors.New(resp.Status)
+		return fmt.Errorf("replica %s: %s", id, resp.Status)
 	}
 	return nil
 }
 func (c NetworkReplicaClient) Delete(id string) error {
-	req, err := http.NewRequest(http.MethodDelete, c.BaseURL+"/docs/"+id, nil)
+	req, err := http.NewRequest(http.MethodDelete, c.BaseURL+"/docs/"+url.PathEscape(id), nil)
 	if err != nil {
 		return err
 	}
@@ -220,15 +233,16 @@ func (c NetworkReplicaClient) Delete(id string) error {
 	}
 	hc := c.Client
 	if hc == nil {
-		hc = http.DefaultClient
+		hc = &http.Client{Timeout: 30 * time.Second}
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode >= 300 {
-		return errors.New(resp.Status)
+		return fmt.Errorf("replica %s: %s", id, resp.Status)
 	}
 	return nil
 }

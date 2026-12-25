@@ -2,13 +2,18 @@ bcl {
   version "1.0"
 }
 
-# One environment-backed value can be referenced by multiple datasource blocks.
-const MYSQL_DSN = env("MYSQL_DSN", "example:example@tcp(127.0.0.1:3306)/lookupx?parseTime=true&loc=UTC")
+# BCL reuse: one environment-backed value and named blocks spread into
+# other blocks, so shared mappings are written once.
+# The DSN comes from the environment only — no fallback credential.
+const DATABASE_URL = env("DATABASE_URL")
 
-# Named blocks can be spread into other blocks to reuse nested configuration.
-column_set "code_lookup" {
-  column "code" {
+column_set "product_columns" {
+  column "sku" {
     kind "keyword"
+    normalized true
+  }
+  column "title" {
+    kind "text"
     normalized true
   }
   column "description" {
@@ -17,21 +22,21 @@ column_set "code_lookup" {
   }
 }
 
-datasource "first" {
+datasource "catalog" {
   kind "sql_query"
-  driver "mysql"
-  dsn MYSQL_DSN
-  query "SELECT code, description FROM first_table"
-  &column_set.code_lookup
+  driver "postgres"
+  dsn DATABASE_URL
+  query "SELECT id, sku, title, description FROM products"
+  &column_set.product_columns
 }
 
-datasource "second" {
+datasource "archive" {
   kind "sql_query"
-  driver "mysql"
-  dsn MYSQL_DSN
-  query "SELECT code, description FROM second_table"
-  &column_set.code_lookup
-  column "active" {
+  driver "postgres"
+  dsn DATABASE_URL
+  query "SELECT id, sku, title, description, archived FROM products_archive"
+  &column_set.product_columns
+  column "archived" {
     kind "bool"
     normalized true
   }
@@ -41,8 +46,8 @@ index_defaults "record" {
   schema "record"
 }
 
-schema_field_set "lookup_fields" {
-  schema_field "code" {
+schema_field_set "product_fields" {
+  schema_field "sku" {
     kind "keyword"
     indexed true
     stored true
@@ -51,12 +56,11 @@ schema_field_set "lookup_fields" {
     prefix true
     term_search true
   }
-  schema_field "code_no_period" {
-    kind "keyword"
+  schema_field "title" {
+    kind "text"
     indexed true
     stored true
     lowercase true
-    prefix true
     term_search true
   }
   schema_field "description" {
@@ -65,55 +69,6 @@ schema_field_set "lookup_fields" {
     stored true
     lowercase true
     term_search true
-  }
-  schema_field "fulltext" {
-    kind "text"
-    indexed true
-    stored true
-    lowercase true
-    term_search true
-  }
-}
-
-schema_field_set "lookup_fields_with_alias" {
-  schema_field "code" {
-    kind "keyword"
-    indexed true
-    stored true
-    lookup true
-    lowercase true
-    prefix true
-    term_search true
-  }
-  schema_field "code_no_period" {
-    kind "keyword"
-    indexed true
-    stored true
-    lowercase true
-    prefix true
-    term_search true
-  }
-  schema_field "description" {
-    kind "text"
-    indexed true
-    stored true
-    index_alias "fulltext"
-    lowercase true
-    term_search true
-  }
-  schema_field "fulltext" {
-    kind "text"
-    indexed true
-    stored true
-    lowercase true
-    term_search true
-  }
-}
-
-lookup_rule_set "dos_from_date" {
-  lookup_rule "DOS" {
-    target_field "effective_date"
-    operator "gte"
   }
 }
 
@@ -121,31 +76,25 @@ bulk_settings "standard" {
   batch_size 32768
 }
 
-bulk_settings "special" {
-  batch_size 16384
-}
-
-index "first_index" {
+index "products" {
   &index_defaults.record
-  &schema_field_set.lookup_fields_with_alias
-  &lookup_rule_set.dos_from_date
-  datasource "first"
+  &schema_field_set.product_fields
+  datasource "catalog"
   bulk {
     &bulk_settings.standard
-    checkpoint_path "./data/first.json"
   }
 }
 
-index "second_index" {
+index "products_archive" {
   &index_defaults.record
-  &schema_field_set.lookup_fields
-  datasource "second"
-  schema_field "active" {
+  &schema_field_set.product_fields
+  datasource "archive"
+  schema_field "archived" {
     kind "bool"
     indexed true
     stored true
   }
   bulk {
-    &bulk_settings.special
+    &bulk_settings.standard
   }
 }

@@ -1,15 +1,15 @@
-package pkg
+package lookupx
 
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
 	"math"
-	"net"
 	"os"
 	"sort"
 	"strconv"
@@ -38,6 +38,10 @@ type fieldIndex struct {
 	patternCacheMu                          sync.Mutex
 	patternBuildMu                          sync.Mutex
 	exists                                  *Bitmap
+	gen                                     uint64
+	blockCache                              map[string][]float32
+	blockCacheMu                            sync.RWMutex
+	blockCacheGen                           uint64
 	capHint                                 DocID
 	docLengths                              []uint32
 	totalTokens                             uint64
@@ -113,7 +117,7 @@ func newFieldIndex(capHint int, opt FieldOptions) *fieldIndex {
 		uniqueCap = capHint
 	} else if opt.Lookup || opt.Kind == FieldKeyword || opt.Kind == FieldBool || opt.Kind == FieldText || opt.Indexed {
 		// Do not preallocate keyword/text term maps from InitialCapacity. A 1.5M-row
-		// charge-master build with 6 keyword fields used to allocate hundreds of MB
+		// catalog build with 6 keyword fields used to allocate hundreds of MB
 		// before the first page was indexed. Most lookup fields are low/medium
 		// cardinality and Go maps grow acceptably; unique fields still preallocate.
 		termCap = 64
@@ -160,18 +164,19 @@ type schemaField struct {
 	noLower      bool
 }
 
-func detectSpecial(field string) specialNormalizer {
-	lf := strings.ToLower(field)
-	switch {
-	case strings.Contains(lf, "email"):
+// specialFromNormalize maps the explicit FieldOptions.Normalize setting to a
+// normalizer. Field names never imply one.
+func specialFromNormalize(normalize string) specialNormalizer {
+	switch strings.ToLower(normalize) {
+	case "email":
 		return specialEmail
-	case strings.Contains(lf, "phone") || strings.Contains(lf, "mobile"):
+	case "phone":
 		return specialPhone
-	case strings.Contains(lf, "domain") || strings.Contains(lf, "host"):
+	case "domain":
 		return specialDomain
-	case strings.Contains(lf, "url") || strings.Contains(lf, "uri"):
+	case "url":
 		return specialURL
-	case strings.Contains(lf, "ip"):
+	case "ip":
 		return specialIP
 	default:
 		return specialNone
@@ -228,22 +233,53 @@ type Index struct {
 	pendingErr             error
 	aliasColumns           map[string][]FieldID
 	closed                 bool
+	closedAtomic           atomic.Bool
+	extrasPtr              *indexExtras
 	snapshotMu             sync.Mutex
 	partitionSignatureOnce sync.Once
 	partitionSignatures    partitionSignatures
 	mappedRelease          func() error
+	searchMu               sync.RWMutex
+	autoFlushStop          chan struct{}
+	autoFlushDone          chan struct{}
+	geo                    map[string]map[DocID]geoPoint
+	multiStrings           map[string]map[DocID][]string
+	multiNums              map[string]map[DocID][]float64
+	compounds              map[string][]string
+	compoundIndexes        map[string]*fieldIndex
 	tokens                 []string
 	textTermCounts         map[string]uint32
 	scratch                []string
 	valScratch             []string
+	valScratch2            []string
+	anyScratch             []any
+	numScratch             []float64
 }
 
 func New(cfg Config) (*Index, error) {
+	// Safe durability defaults: a WAL-backed index gets batch durability
+	// (strict recovery) unless the caller explicitly chose a mode.
+	if cfg.Durability != "" {
+		mode, err := ParseDurabilityMode(string(cfg.Durability))
+		if err != nil {
+			return nil, err
+		}
+		cfg.Durability = mode
+		mode.ApplyToConfig(&cfg)
+	} else if cfg.EnableWAL || cfg.WALPath != "" {
+		cfg.Durability = DefaultDurability
+		// Respect an explicit WALSyncEveryWrite=true (sync); otherwise
+		// batch turns strict recovery on.
+		if cfg.WALSyncEveryWrite {
+			cfg.Durability = DurabilitySync
+		}
+		cfg.StrictRecovery = true
+	}
 	capHint := cfg.InitialCapacity
 	if capHint < 0 {
 		capHint = 0
 	}
-	ix := &Index{cfg: cfg, nextDocID: 1, deleted: NewBitmapCap(DocID(capHint + 1)), live: NewBitmapCap(DocID(capHint + 1)), expires: make(map[DocID]int64), fields: map[string]*fieldIndex{}, fieldIDs: map[string]FieldID{}, numeric: map[string]map[DocID]float64{}, numericDense: map[string][]float64{}, numericExists: map[string]*Bitmap{}, numSorted: map[string][]numPair{}, numDirty: map[string]bool{}, strings: map[string][]string{}, vectors: map[string]map[DocID][]float64{}, anns: map[string]*VectorANN{}, ip4: map[string]map[DocID]uint32{}, ip4Sorted: map[string][]ipPair{}, ip4Dirty: map[string]bool{}, docToExt: make([]string, 1, capHint+1)}
+	ix := &Index{cfg: cfg, nextDocID: 1, deleted: NewBitmapCap(DocID(capHint + 1)), live: NewBitmapCap(DocID(capHint + 1)), expires: make(map[DocID]int64), fields: map[string]*fieldIndex{}, fieldIDs: map[string]FieldID{}, numeric: map[string]map[DocID]float64{}, numericDense: map[string][]float64{}, numericExists: map[string]*Bitmap{}, numSorted: map[string][]numPair{}, numDirty: map[string]bool{}, strings: map[string][]string{}, geo: map[string]map[DocID]geoPoint{}, multiStrings: map[string]map[DocID][]string{}, multiNums: map[string]map[DocID][]float64{}, compounds: map[string][]string{}, compoundIndexes: map[string]*fieldIndex{}, vectors: map[string]map[DocID][]float64{}, anns: map[string]*VectorANN{}, ip4: map[string]map[DocID]uint32{}, ip4Sorted: map[string][]ipPair{}, ip4Dirty: map[string]bool{}, docToExt: make([]string, 1, capHint+1)}
 	if !cfg.DisableSource {
 		ix.docs = make([]Document, 1, capHint+1)
 	}
@@ -266,13 +302,19 @@ func New(cfg Config) (*Index, error) {
 		if opt.MinPrefix < 0 || opt.MaxPrefix < 0 || opt.MaxPrefix > 0 && opt.MaxPrefix < opt.MinPrefix || opt.MinGram < 0 || opt.MaxGram < 0 || opt.MaxGram > 0 && opt.MaxGram < opt.MinGram {
 			return nil, fmt.Errorf("field %q has invalid prefix or n-gram bounds", name)
 		}
-		if opt.Analyzer != "" {
+		for _, aname := range []string{opt.Analyzer, opt.SearchAnalyzer} {
+			if aname == "" {
+				continue
+			}
 			analyzerMu.RLock()
-			a := analyzers[opt.Analyzer]
+			a := analyzers[aname]
 			analyzerMu.RUnlock()
 			if a == nil {
-				return nil, fmt.Errorf("field %q has unknown analyzer %q", name, opt.Analyzer)
+				return nil, fmt.Errorf("%w: field %q analyzer %q", ErrUnknownAnalyzer, name, aname)
 			}
+		}
+		if opt.Normalize != "" && specialFromNormalize(opt.Normalize) == specialNone {
+			return nil, fmt.Errorf("field %q has unknown normalize %q", name, opt.Normalize)
 		}
 		if opt.Unique && opt.Kind != FieldKeyword && opt.Kind != FieldBool {
 			return nil, fmt.Errorf("unique field %q must be keyword or boolean", name)
@@ -289,7 +331,7 @@ func New(cfg Config) (*Index, error) {
 			}
 		}
 		fi := newFieldIndex(capHint, opt)
-		sp := detectSpecial(name)
+		sp := specialFromNormalize(opt.Normalize)
 		ix.fields[name] = fi
 		ix.fieldIDs[name] = fid
 		var analyzeFn func(text string, dst []string) []string
@@ -387,15 +429,35 @@ func New(cfg Config) (*Index, error) {
 			ix.fieldList[i].numericEx = ix.numericExists[sf.name]
 		}
 	}
+	for _, fields := range cfg.Compounds {
+		ix.registerCompoundLocked(fields)
+	}
 	if cfg.EnableWAL && cfg.WALPath != "" {
-		if err := os.MkdirAll(dir(cfg.WALPath), 0755); err != nil {
+		if err := os.MkdirAll(dir(cfg.WALPath), 0700); err != nil {
 			return nil, err
 		}
-		f, err := os.OpenFile(cfg.WALPath, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0644)
+		f, err := os.OpenFile(cfg.WALPath, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0600)
 		if err != nil {
 			return nil, err
 		}
 		ix.wal = f
+	}
+	if cfg.AutoFlushEvery > 0 && ix.wal != nil {
+		ix.autoFlushStop = make(chan struct{})
+		ix.autoFlushDone = make(chan struct{})
+		go func(stop, done chan struct{}) {
+			defer close(done)
+			t := time.NewTicker(cfg.AutoFlushEvery)
+			defer t.Stop()
+			for {
+				select {
+				case <-stop:
+					return
+				case <-t.C:
+					_ = ix.Flush()
+				}
+			}
+		}(ix.autoFlushStop, ix.autoFlushDone)
 	}
 	return ix, nil
 }
@@ -419,12 +481,74 @@ func Open(cfg Config) (*Index, error) {
 	}
 	return ix, nil
 }
+
+// EnableCompound registers a compound-key field set indexed on every
+// subsequent Upsert (existing documents are backfilled from source when
+// retained). Compound queries also work without registration via term
+// intersection, but registration makes them a single posting lookup.
+func (ix *Index) EnableCompound(fields ...string) {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	ix.registerCompoundLocked(fields)
+	// Backfill from retained source documents.
+	if !ix.cfg.DisableSource {
+		key := compoundField(fields)
+		fi := ix.compoundIndexes[key]
+		for did := DocID(1); did < ix.nextDocID; did++ {
+			if ix.isDeletedOrExpiredLocked(did) || int(did) >= len(ix.docs) || ix.docs[did] == nil {
+				continue
+			}
+			if val, ok := ix.compoundValueForDoc(fields, ix.docs[did]); ok {
+				addTerm(fi, val, did, false)
+			}
+		}
+	}
+}
+
+func (ix *Index) registerCompoundLocked(fields []string) {
+	if len(fields) == 0 {
+		return
+	}
+	key := compoundField(fields)
+	if ix.compounds == nil {
+		ix.compounds = map[string][]string{}
+		ix.compoundIndexes = map[string]*fieldIndex{}
+	}
+	if _, ok := ix.compounds[key]; ok {
+		return
+	}
+	ix.compounds[key] = append([]string(nil), fields...)
+	ix.compoundIndexes[key] = newFieldIndex(0, FieldOptions{Kind: FieldKeyword, Lookup: true})
+}
+
+func (ix *Index) compoundValueForDoc(fields []string, doc Document) (string, bool) {
+	vals := make([]string, len(fields))
+	for i, f := range fields {
+		v, ok := doc[f]
+		if !ok || v == nil {
+			return "", false
+		}
+		opt := ix.cfg.Schema.Fields[f]
+		vals[i] = normalizeStringByKind(specialFromNormalize(opt.Normalize), valueString(v), opt.Lowercase)
+		if vals[i] == "" {
+			return "", false
+		}
+	}
+	return compoundValue(vals), true
+}
+
 func (ix *Index) Close() error {
+	if ix.autoFlushStop != nil {
+		close(ix.autoFlushStop)
+		<-ix.autoFlushDone
+		ix.autoFlushStop = nil
+	}
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	// The global extras registry otherwise roots every closed partition and all
 	// of its postings forever, including partitions opened by a single query.
 	ix.closed = true
+	ix.closedAtomic.Store(true)
 	extraIndexes.Delete(ix)
 	var err error
 	if ix.wal != nil {
@@ -441,20 +565,91 @@ func (ix *Index) Close() error {
 }
 
 func (ix *Index) Upsert(id string, doc Document) error {
+	ix.searchMu.Lock()
+	defer ix.searchMu.Unlock()
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	return ix.upsertLocked(id, doc, true)
 }
 
-func (ix *Index) BatchUpsert(docs map[string]Document) error {
-	ix.mu.Lock()
-	defer ix.mu.Unlock()
-	for id, d := range docs {
-		if err := ix.upsertLocked(id, d, true); err != nil {
-			return err
-		}
-	}
+// validateDocValuesLocked rejects non-finite numerics, unparseable
+// numeric/date values and invalid geo points before any mutation.
+// Empty strings are treated as missing, not invalid.
+func (ix *Index) validateDocValuesLocked(doc Document) error {
+	// Merged into validateDocumentLocked (single-pass preflight).
 	return nil
+}
+
+// sliceValuesInto is sliceValues without allocating for scalar values:
+// dst is reused scratch (callers hold ix.mu).
+func (ix *Index) sliceValuesInto(v any) []any {
+	switch x := v.(type) {
+	case []any:
+		return x
+	case []string:
+		ix.anyScratch = ix.anyScratch[:0]
+		for _, e := range x {
+			ix.anyScratch = append(ix.anyScratch, e)
+		}
+		return ix.anyScratch
+	case []float64:
+		ix.anyScratch = ix.anyScratch[:0]
+		for _, e := range x {
+			ix.anyScratch = append(ix.anyScratch, e)
+		}
+		return ix.anyScratch
+	case []int:
+		ix.anyScratch = ix.anyScratch[:0]
+		for _, e := range x {
+			ix.anyScratch = append(ix.anyScratch, e)
+		}
+		return ix.anyScratch
+	default:
+		ix.anyScratch = append(ix.anyScratch[:0], v)
+		return ix.anyScratch
+	}
+}
+
+func sliceValues(v any) []any {
+	switch x := v.(type) {
+	case []any:
+		return x
+	case []string:
+		out := make([]any, len(x))
+		for i, e := range x {
+			out[i] = e
+		}
+		return out
+	case []float64:
+		out := make([]any, len(x))
+		for i, e := range x {
+			out[i] = e
+		}
+		return out
+	case []int:
+		out := make([]any, len(x))
+		for i, e := range x {
+			out[i] = e
+		}
+		return out
+	default:
+		return []any{v}
+	}
+}
+
+// BatchUpsert is atomic: every document is validated (including unique
+// constraints against the index and within the batch) before any is applied.
+func (ix *Index) BatchUpsert(docs map[string]Document) error {
+	ids := make([]string, 0, len(docs))
+	for id := range docs {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	list := make([]Document, len(ids))
+	for i, id := range ids {
+		list[i] = docs[id]
+	}
+	return ix.BatchUpsertSlice(ids, list)
 }
 
 // BatchUpsertSlice is the lowest-overhead generic batch API. It avoids map iteration
@@ -463,11 +658,58 @@ func (ix *Index) BatchUpsertSlice(ids []string, docs []Document) error {
 	if len(ids) != len(docs) {
 		return errors.New("ids/docs length mismatch")
 	}
+	ix.searchMu.Lock()
+	defer ix.searchMu.Unlock()
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
+	if err := ix.validateBatchLocked(ids, docs); err != nil {
+		return err
+	}
 	for i := range ids {
 		if err := ix.upsertLocked(ids[i], docs[i], true); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+func (ix *Index) validateBatchLocked(ids []string, docs []Document) error {
+	seenIDs := map[string]bool{}
+	uniqueSeen := map[string]string{} // field=value -> doc id
+	for i := range ids {
+		if ids[i] == "" {
+			return errors.New("id required")
+		}
+		if seenIDs[ids[i]] {
+			return fmt.Errorf("%w: duplicate id %q in batch", ErrInvalidDocument, ids[i])
+		}
+		seenIDs[ids[i]] = true
+		if err := ix.validateDocumentLocked(docs[i]); err != nil {
+			return err
+		}
+		if err := ix.validateDocValuesLocked(docs[i]); err != nil {
+			return err
+		}
+		for _, sf := range ix.fieldList {
+			if !sf.opt.Unique {
+				continue
+			}
+			v, ok := docs[i][sf.name]
+			if !ok || v == nil {
+				continue
+			}
+			for _, raw := range valuesInto(v, nil) {
+				val := normalizeStringByKind(sf.special, raw, sf.opt.Lowercase)
+				key := sf.name + "\x00" + val
+				if prev, dup := uniqueSeen[key]; dup && prev != ids[i] {
+					return fmt.Errorf("unique constraint violation on %s=%s", sf.name, val)
+				}
+				uniqueSeen[key] = ids[i]
+				if did, exists := sf.fi.unique[val]; exists && !ix.isDeletedOrExpiredLocked(did) &&
+					(ix.cfg.AppendOnly || ix.externalID(did) != ids[i]) && !seenIDs[ix.externalID(did)] {
+					return fmt.Errorf("unique constraint violation on %s=%s", sf.name, val)
+				}
+			}
 		}
 	}
 	return nil
@@ -487,6 +729,9 @@ func (ix *Index) upsertLocked(id string, doc Document, log bool) error {
 		return errors.New("id required")
 	}
 	if err := ix.validateDocumentLocked(doc); err != nil {
+		return err
+	}
+	if err := ix.validateDocValuesLocked(doc); err != nil {
 		return err
 	}
 	for _, sf := range ix.fieldList {
@@ -536,10 +781,21 @@ func (ix *Index) upsertLocked(id string, doc Document, log bool) error {
 	ix.indexDocLocked(did, doc)
 	return nil
 }
-func (ix *Index) Delete(id string) error { return ix.delete(id, true) }
+func (ix *Index) Delete(id string) error {
+	ix.searchMu.Lock()
+	defer ix.searchMu.Unlock()
+	return ix.delete(id, true)
+}
+
+// BatchDelete deletes all ids under one lock; readers never see a
+// partially applied batch.
 func (ix *Index) BatchDelete(ids []string) error {
+	ix.searchMu.Lock()
+	defer ix.searchMu.Unlock()
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
 	for _, id := range ids {
-		if err := ix.Delete(id); err != nil {
+		if err := ix.deleteLocked(id, true); err != nil {
 			return err
 		}
 	}
@@ -551,8 +807,8 @@ func (ix *Index) delete(id string, log bool) error {
 	return ix.deleteLocked(id, log)
 }
 func (ix *Index) deleteLocked(id string, log bool) error {
-	if ix.closed {
-		return os.ErrClosed
+	if err := ix.guardMutationLocked(); err != nil {
+		return err
 	}
 	if ix.cfg.AppendOnly {
 		return errors.New("delete by external id is disabled in append-only indexes")
@@ -577,7 +833,7 @@ func (ix *Index) deleteLocked(id string, log bool) error {
 func (ix *Index) Get(id string) (Document, bool) {
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
-	if ix.cfg.AppendOnly {
+	if ix.closed || ix.cfg.AppendOnly {
 		return nil, false
 	}
 	did, ok := ix.extToDoc[id]
@@ -709,6 +965,12 @@ func (ix *Index) Count(q Query) int {
 	// Avoid materializing complements for common count-only queries.
 	switch x := q.(type) {
 	case Term:
+		if ix.isTextField(x.Field) {
+			bm := x.eval(ix)
+			ix.mu.RLock()
+			defer ix.mu.RUnlock()
+			return ix.countLiveLocked(bm)
+		}
 		return ix.CountTerm(x.Field, x.Value)
 	case MatchAll:
 		ix.mu.RLock()
@@ -759,134 +1021,266 @@ func (ix *Index) Search(req SearchRequest) Result {
 	return res
 }
 func (ix *Index) searchAdvanced(req SearchRequest, dst []Hit, start int64) Result {
+	// Partition corpus/cursor path keeps the legacy global scorer (its
+	// statistics are supplied by the partition layer).
+	if global, ok := globalTermFromQuery(req.Query); ok && (req.corpus != nil || req.after != nil) &&
+		len(req.Sort) == 0 && len(req.Facets) == 0 && req.CollapseField == "" {
+		return ix.searchGlobalLegacy(req, global, dst, start)
+	}
 	bm := req.Query.eval(ix)
+	plan := ix.buildScorePlan(req.Query, 1)
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
-	if global, ok := globalTermFromQuery(req.Query); ok && len(req.Sort) == 0 && len(req.Facets) == 0 {
-		ws := globalScorePool.Get().(*globalScoreWorkspace)
-		count := bm.Count()
-		sparse := int(ix.nextDocID) > 4096 && count < int(ix.nextDocID)/16
-		if sparse {
-			if ws.sparse == nil {
-				ws.sparse = make(map[DocID]float64, count)
+	n := float64(ix.countLiveLocked(ix.live))
+	rp := ix.resolvePlan(plan, n)
+	ranked := plan.hasScore()
+	facets := ix.facetsWithOptionsLocked(bm, req.Facets, req.FacetOptions)
+	aggs := ix.aggregateLocked(bm, req.Aggregations)
+	after, _ := decodeSearchAfter(req.SearchAfter)
+	if req.Offset < 0 {
+		req.Offset = 0
+	}
+	keep := req.Offset + req.Limit
+	if keep < req.Offset {
+		keep = 1 << 30
+	}
+
+	var ordered []scoredDoc
+	total := 0
+	collapsedTotal := 0
+	scoreSort := false
+	for _, sf := range req.Sort {
+		if sf.Field == "_score" {
+			scoreSort = true
+		}
+	}
+	switch {
+	case req.CollapseField != "":
+		// Score/sort all matches, keep best per collapse value.
+		all := ix.scoreAllLocked(rp, bm, ranked)
+		total = len(all)
+		if len(req.Sort) > 0 {
+			ix.sortScoredLocked(all, req.Sort, rp)
+		} else if ranked {
+			sort.Slice(all, func(i, j int) bool { return globalRankBetter(all[i], all[j]) })
+		}
+		seen := map[string]bool{}
+		for _, sd := range all {
+			key := ""
+			if vals := ix.docStringValuesLocked(req.CollapseField, sd.id); len(vals) > 0 {
+				key = vals[0]
 			}
-			ws.scores = ws.scores[:0]
-		} else if cap(ws.scores) < int(ix.nextDocID) {
-			ws.scores = make([]float64, ix.nextDocID)
-		} else {
-			ws.scores = ws.scores[:ix.nextDocID]
-		}
-		ws.touched = ws.touched[:0]
-		ix.globalBM25ScoresLocked(global, ws, bm, req.corpus)
-		hasPrefixField := false
-		for _, field := range ix.globalTermFields(global) {
-			if ix.cfg.Schema.Fields[field].Prefix {
-				hasPrefixField = true
-				break
+			if seen[key] {
+				continue
 			}
+			seen[key] = true
+			ordered = append(ordered, sd)
 		}
-		if req.Offset < 0 {
-			req.Offset = 0
-		}
-		keep := req.Offset + req.Limit
-		if keep < req.Offset { // Guard integer overflow on unusually large requests.
-			keep = count
-		}
-		if keep > count {
-			keep = count
-		}
-		ranked := ws.ranked[:0]
-		total := 0
+		collapsedTotal = len(ordered)
+	case len(req.Sort) > 0 && !scoreSort:
+		ids := make([]DocID, 0, bm.Count())
 		bm.Each(func(id DocID) bool {
 			if !ix.isDeletedOrExpiredLocked(id) {
-				total++
-				var score float64
-				if sparse {
-					score = ws.sparse[id]
-				} else {
-					score = ws.scores[id]
-				}
-				if score == 0 && (global.Fuzzy || hasPrefixField) {
-					score = 0.1
-				}
-				if req.after != nil && !req.after.before(score, req.ordinal, id) {
-					return true
-				}
-				candidate := scoredDoc{id: id, score: score}
-				if len(ranked) < keep {
-					ranked = globalTopKPush(ranked, candidate)
-				} else if keep > 0 && globalRankBetter(candidate, ranked[0]) {
-					globalTopKReplaceWorst(ranked, candidate)
-				}
+				ids = append(ids, id)
 			}
 			return true
 		})
-		sort.Slice(ranked, func(i, j int) bool { return globalRankBetter(ranked[i], ranked[j]) })
-		from := req.Offset
-		if from > len(ranked) {
-			from = len(ranked)
-		}
-		to := from + req.Limit
-		if to < from || to > len(ranked) {
-			to = len(ranked)
-		}
-		hits := dst[:0]
-		for _, rankedDoc := range ranked[from:to] {
-			id := rankedDoc.id
-			h := Hit{ID: ix.externalID(id), DocID: id, Score: rankedDoc.score}
-			if req.WithDocs {
-				h.Doc = ix.projectLocked(id, req.Projection)
+		total = len(ids)
+		ids = ix.sortTopKLocked(ids, req.Sort, keep, nil)
+		for _, id := range ids {
+			score := 1.0
+			if ranked {
+				score = rp.score(ix, id)
 			}
-			hits = append(hits, h)
+			ordered = append(ordered, scoredDoc{id: id, score: score})
 		}
-		for _, id := range ws.touched {
-			ws.scores[id] = 0
+	case ranked:
+		ordered, total = ix.scoreTopK(rp, bm, keep, after)
+		if len(req.Sort) > 0 {
+			// _score sort (possibly with tie-break fields): re-sort window.
+			ix.sortScoredLocked(ordered, req.Sort, rp)
 		}
-		if cap(ranked) <= 8192 {
-			ws.ranked = ranked[:0]
-		}
-		if sparse {
-			clear(ws.sparse)
-			if count > 65536 {
-				ws.sparse = nil
+	default:
+		ids := make([]DocID, 0, bm.Count())
+		bm.Each(func(id DocID) bool {
+			if !ix.isDeletedOrExpiredLocked(id) {
+				ids = append(ids, id)
 			}
+			return true
+		})
+		total = len(ids)
+		if len(req.Sort) > 0 {
+			ids = ix.sortTopKLocked(ids, req.Sort, keep, nil)
+		} else if len(ids) > keep {
+			ids = ids[:keep]
 		}
-		if cap(ws.scores) <= 1<<20 {
-			globalScorePool.Put(ws)
+		for _, id := range ids {
+			ordered = append(ordered, scoredDoc{id: id, score: 1})
 		}
-		return Result{Total: total, Hits: hits, Took: ix.elapsed(start)}
 	}
-	ids := make([]DocID, 0, bm.Count())
-	total := 0
+
+	// Rescore window.
+	if req.RescoreQuery != nil && len(ordered) > 0 {
+		window := req.RescoreWindow
+		if window <= 0 || window > len(ordered) {
+			window = len(ordered)
+		}
+		rescorePlan := ix.resolvePlan(ix.buildScorePlan(req.RescoreQuery, 1), n)
+		for i := 0; i < window; i++ {
+			ordered[i].score += rescorePlan.score(ix, ordered[i].id)
+		}
+		sort.Slice(ordered[:window], func(i, j int) bool { return globalRankBetter(ordered[i], ordered[j]) })
+	}
+
+	from := req.Offset
+	if after != nil {
+		from = 0
+	}
+	if from > len(ordered) {
+		from = len(ordered)
+	}
+	to := from + req.Limit
+	if to < from || to > len(ordered) {
+		to = len(ordered)
+	}
+	hits := dst[:0]
+	for _, sd := range ordered[from:to] {
+		h := Hit{ID: ix.externalID(sd.id), DocID: sd.id, Score: sd.score}
+		if req.WithDocs {
+			h.Doc = ix.projectLocked(sd.id, req.Projection)
+		}
+		if req.Explain {
+			h.Explanation = rp.explain(ix, sd.id)
+		}
+		hits = append(hits, h)
+	}
+	if req.Highlight != nil {
+		ix.applyHighlightsLocked(hits, req.Highlight, rp.highlightTerms())
+	}
+	res := Result{Total: total, Hits: hits, Facets: facets, Aggregations: aggs,
+		CollapsedTotal: collapsedTotal, Took: ix.elapsed(start)}
+	if len(hits) > 0 && (ranked || after != nil) {
+		last := hits[len(hits)-1]
+		res.NextSearchAfter = (&searchAfterCursor{Score: last.Score, DocID: last.DocID}).encode()
+	}
+	return res
+}
+
+// scoreAllLocked scores every live candidate (collapse / full-sort paths).
+func (ix *Index) scoreAllLocked(rp *resolvedPlan, bm *Bitmap, ranked bool) []scoredDoc {
+	out := make([]scoredDoc, 0, bm.Count())
 	bm.Each(func(id DocID) bool {
 		if ix.isDeletedOrExpiredLocked(id) {
 			return true
 		}
-		total++
-		ids = append(ids, id)
+		score := 1.0
+		if ranked {
+			score = rp.score(ix, id)
+		}
+		out = append(out, scoredDoc{id: id, score: score})
 		return true
 	})
-	if len(req.Sort) > 0 {
-		ix.sortIDsLocked(ids, req.Sort)
+	return out
+}
+
+// searchGlobalLegacy is the partition-corpus GlobalTerm path with boost,
+// configurable BM25 parameters and hoisted term-frequency lookups.
+func (ix *Index) searchGlobalLegacy(req SearchRequest, global GlobalTerm, dst []Hit, start int64) Result {
+	bm := req.Query.eval(ix)
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	ws := globalScorePool.Get().(*globalScoreWorkspace)
+	count := bm.Count()
+	sparse := int(ix.nextDocID) > 4096 && count < int(ix.nextDocID)/16
+	if sparse {
+		if ws.sparse == nil {
+			ws.sparse = make(map[DocID]float64, count)
+		}
+		ws.scores = ws.scores[:0]
+	} else if cap(ws.scores) < int(ix.nextDocID) {
+		ws.scores = make([]float64, ix.nextDocID)
+	} else {
+		ws.scores = ws.scores[:ix.nextDocID]
 	}
-	facets := ix.facetsLocked(bm, req.Facets)
+	ws.touched = ws.touched[:0]
+	ix.globalBM25ScoresLocked(global, ws, bm, req.corpus)
+	hasPrefixField := false
+	for _, field := range ix.globalTermFields(global) {
+		if ix.cfg.Schema.Fields[field].Prefix {
+			hasPrefixField = true
+			break
+		}
+	}
+	if req.Offset < 0 {
+		req.Offset = 0
+	}
+	keep := req.Offset + req.Limit
+	if keep < req.Offset {
+		keep = count
+	}
+	if keep > count {
+		keep = count
+	}
+	ranked := ws.ranked[:0]
+	total := 0
+	bm.Each(func(id DocID) bool {
+		if !ix.isDeletedOrExpiredLocked(id) {
+			total++
+			var score float64
+			if sparse {
+				score = ws.sparse[id]
+			} else {
+				score = ws.scores[id]
+			}
+			if score == 0 && (global.Fuzzy || hasPrefixField) {
+				score = 0.1
+			}
+			if req.after != nil && !req.after.before(score, req.ordinal, id) {
+				return true
+			}
+			candidate := scoredDoc{id: id, score: score}
+			if len(ranked) < keep {
+				ranked = globalTopKPush(ranked, candidate)
+			} else if keep > 0 && globalRankBetter(candidate, ranked[0]) {
+				globalTopKReplaceWorst(ranked, candidate)
+			}
+		}
+		return true
+	})
+	sort.Slice(ranked, func(i, j int) bool { return globalRankBetter(ranked[i], ranked[j]) })
 	from := req.Offset
-	if from > len(ids) {
-		from = len(ids)
+	if from > len(ranked) {
+		from = len(ranked)
 	}
 	to := from + req.Limit
-	if to < from || to > len(ids) {
-		to = len(ids)
+	if to < from || to > len(ranked) {
+		to = len(ranked)
 	}
 	hits := dst[:0]
-	for _, id := range ids[from:to] {
-		h := Hit{ID: ix.externalID(id), DocID: id, Score: 1}
+	for _, rankedDoc := range ranked[from:to] {
+		id := rankedDoc.id
+		h := Hit{ID: ix.externalID(id), DocID: id, Score: rankedDoc.score}
 		if req.WithDocs {
 			h.Doc = ix.projectLocked(id, req.Projection)
 		}
 		hits = append(hits, h)
 	}
-	return Result{Total: total, Hits: hits, Facets: facets, Took: ix.elapsed(start)}
+	for _, id := range ws.touched {
+		ws.scores[id] = 0
+	}
+	if cap(ranked) <= 8192 {
+		ws.ranked = ranked[:0]
+	}
+	if sparse {
+		clear(ws.sparse)
+		if count > 65536 {
+			ws.sparse = nil
+		}
+	}
+	if cap(ws.scores) <= 1<<20 {
+		globalScorePool.Put(ws)
+	}
+	return Result{Total: total, Hits: hits, Took: ix.elapsed(start)}
 }
 
 func globalTermFromQuery(q Query) (GlobalTerm, bool) {
@@ -950,82 +1344,95 @@ func (ix *Index) globalBM25ScoresLocked(q GlobalTerm, ws *globalScoreWorkspace, 
 			if fi == nil {
 				continue
 			}
-			term := normalizeSpecialString(field, word, opt.Lowercase)
-			avgdl := 1.0
-			if docs := fi.exists.Count(); docs > 0 && fi.totalTokens > 0 {
-				avgdl = float64(fi.totalTokens) / float64(docs)
-			}
-			idfFor := func(t string, df float64) float64 {
+			for _, term := range analyzedTermsForField(opt, word) {
+				k1, bp := ix.bm25Params(field)
+				boost := ix.fieldBoost(field)
+				if q.Boost > 0 {
+					boost *= q.Boost
+				}
+				extra, pos := fi.extraTF[term], fi.positions[term]
+				avgdl := 1.0
+				if docs := fi.exists.Count(); docs > 0 && fi.totalTokens > 0 {
+					avgdl = float64(fi.totalTokens) / float64(docs)
+				}
+				idfFor := func(t string, df float64) float64 {
+					if corpus != nil {
+						df = float64(corpus.df[scoreTerm{field, t}])
+					}
+					return math.Log(1 + (n-df+0.5)/(df+0.5))
+				}
 				if corpus != nil {
-					df = float64(corpus.df[scoreTerm{field, t}])
+					if c := corpus.lengths[field]; c.docs > 0 && c.tokens > 0 {
+						avgdl = float64(c.tokens) / float64(c.docs)
+					}
 				}
-				return math.Log(1 + (n-df+0.5)/(df+0.5))
-			}
-			if corpus != nil {
-				if c := corpus.lengths[field]; c.docs > 0 && c.tokens > 0 {
-					avgdl = float64(c.tokens) / float64(c.docs)
+				if did := fi.termOne[term]; did != 0 {
+					idf := idfFor(term, 1)
+					add(did, boost*idf*tfNormWith(fi, extra, pos, did, avgdl, k1, bp))
 				}
-			}
-			if did := fi.termOne[term]; did != 0 {
-				idf := idfFor(term, 1)
-				add(did, idf*ix.bm25TFNormLocked(fi, term, did, avgdl))
-			}
-			if b := fi.terms[term]; b != nil {
-				idf := idfFor(term, float64(ix.countLiveLocked(b)))
-				if candidateCount < b.Count()/4 {
-					candidates.Each(func(id DocID) bool {
-						if b.Has(id) {
-							scoreHit(id, idf*ix.bm25TFNormLocked(fi, term, id, avgdl))
+				if b := fi.terms[term]; b != nil {
+					idf := idfFor(term, float64(ix.countLiveLocked(b)))
+					if candidateCount < b.Count()/4 {
+						candidates.Each(func(id DocID) bool {
+							if b.Has(id) {
+								scoreHit(id, boost*idf*tfNormWith(fi, extra, pos, id, avgdl, k1, bp))
+							}
+							return true
+						})
+					} else {
+						b.Each(func(id DocID) bool {
+							if candidates.Has(id) {
+								scoreHit(id, boost*idf*tfNormWith(fi, extra, pos, id, avgdl, k1, bp))
+							}
+							return true
+						})
+					}
+				}
+				if did, exists := fi.unique[term]; exists {
+					add(did, boost*idfFor(term, 1)*tfNormWith(fi, extra, pos, did, avgdl, k1, bp))
+				}
+				if q.Fuzzy && opt.Fuzzy && term != "" {
+					fi.eachFuzzy(term, 1, 128, func(candidate string) {
+						if candidate == term {
+							return
 						}
-						return true
-					})
-				} else {
-					b.Each(func(id DocID) bool {
-						if candidates.Has(id) {
-							scoreHit(id, idf*ix.bm25TFNormLocked(fi, term, id, avgdl))
+						if did := fi.unique[candidate]; did != 0 {
+							add(did, .8*idfFor(candidate, 1))
 						}
-						return true
+						if did := fi.termOne[candidate]; did != 0 {
+							idf := idfFor(candidate, 1)
+							add(did, .8*boost*idf*tfNormWith(fi, fi.extraTF[candidate], fi.positions[candidate], did, avgdl, k1, bp))
+						}
+						if posting := fi.terms[candidate]; posting != nil {
+							idf := idfFor(candidate, float64(ix.countLiveLocked(posting)))
+							posting.Each(func(id DocID) bool {
+								add(id, .8*boost*idf*tfNormWith(fi, fi.extraTF[candidate], fi.positions[candidate], id, avgdl, k1, bp))
+								return true
+							})
+						}
 					})
 				}
-			}
-			if did, exists := fi.unique[term]; exists {
-				add(did, idfFor(term, 1)*ix.bm25TFNormLocked(fi, term, did, avgdl))
-			}
-			if q.Fuzzy && opt.Fuzzy && term != "" {
-				fi.eachFuzzy(term, 1, 128, func(candidate string) {
-					if candidate == term {
-						return
-					}
-					if did := fi.unique[candidate]; did != 0 {
-						add(did, .8*idfFor(candidate, 1))
-					}
-					if did := fi.termOne[candidate]; did != 0 {
-						idf := idfFor(candidate, 1)
-						add(did, .8*idf*ix.bm25TFNormLocked(fi, candidate, did, avgdl))
-					}
-					if posting := fi.terms[candidate]; posting != nil {
-						idf := idfFor(candidate, float64(ix.countLiveLocked(posting)))
-						posting.Each(func(id DocID) bool { add(id, .8*idf*ix.bm25TFNormLocked(fi, candidate, id, avgdl)); return true })
-					}
-				})
 			}
 		}
 	}
 }
 
 func (ix *Index) bm25TFNormLocked(fi *fieldIndex, term string, id DocID, avgdl float64) float64 {
+	return tfNormWith(fi, fi.extraTF[term], fi.positions[term], id, avgdl, 1.2, 0.75)
+}
+
+func tfNormWith(fi *fieldIndex, extra map[DocID]uint16, pos map[DocID][]uint32, id DocID, avgdl, k1, b float64) float64 {
 	tf, dl := 1.0, 1.0
-	if byDoc := fi.extraTF[term]; byDoc != nil && byDoc[id] > 1 {
-		tf = float64(byDoc[id])
-	} else if byDoc := fi.positions[term]; byDoc != nil {
-		if positions := byDoc[id]; len(positions) > 0 {
+	if extra != nil && extra[id] > 1 {
+		tf = float64(extra[id])
+	} else if pos != nil {
+		if positions := pos[id]; len(positions) > 0 {
 			tf = float64(len(positions))
 		}
 	}
 	if int(id) < len(fi.docLengths) && fi.docLengths[id] > 0 {
 		dl = float64(fi.docLengths[id])
 	}
-	const k1, b = 1.2, 0.75
 	return tf * (k1 + 1) / (tf + k1*(1-b+b*dl/avgdl))
 }
 
@@ -1096,55 +1503,224 @@ func (ix *Index) numericValueLocked(field string, id DocID) (float64, bool) {
 	return vals[id], true
 }
 
-func (ix *Index) sortIDsLocked(ids []DocID, fields []SortField) {
-	sort.SliceStable(ids, func(i, j int) bool {
-		a, b := ids[i], ids[j]
-		for _, sf := range fields {
-			opt := ix.cfg.Schema.Fields[sf.Field]
-			if opt.Kind == FieldInt || opt.Kind == FieldFloat || opt.Kind == FieldTime {
-				av, aok := ix.numericValueLocked(sf.Field, a)
-				bv, bok := ix.numericValueLocked(sf.Field, b)
-				if !aok || !bok {
-					if aok == bok {
-						continue
-					}
-					less := missingLess(aok, sf.Missing)
-					if sf.Desc {
-						return !less
-					}
-					return less
-				}
-				if av == bv {
-					continue
-				}
-				if sf.Desc {
-					return av > bv
-				}
-				return av < bv
+// sortCompareLocked compares two docs by sort fields; scores may be nil
+// unless a _score field is present. Missing placement is independent of Desc.
+func (ix *Index) sortCompareLocked(a, b DocID, fields []SortField, scores map[DocID]float64) int {
+	for _, sf := range fields {
+		if sf.Field == "_score" {
+			av, bv := scores[a], scores[b]
+			if av == bv {
+				continue
 			}
-			av, aok := ix.stringValue(sf.Field, a)
-			bv, bok := ix.stringValue(sf.Field, b)
+			if sf.Desc {
+				if av > bv {
+					return -1
+				}
+				return 1
+			}
+			if av < bv {
+				return -1
+			}
+			return 1
+		}
+		opt := ix.cfg.Schema.Fields[sf.Field]
+		if opt.Kind == FieldGeo {
+			pa, aok := ix.geoPointLocked(sf.Field, a)
+			pb, bok := ix.geoPointLocked(sf.Field, b)
 			if !aok || !bok {
 				if aok == bok {
 					continue
 				}
-				less := missingLess(aok, sf.Missing)
-				if sf.Desc {
-					return !less
+				if missingLess(aok, sf.Missing) {
+					return -1
 				}
-				return less
+				return 1
+			}
+			da := haversineKm(sf.Lat, sf.Lon, pa.lat, pa.lon)
+			db := haversineKm(sf.Lat, sf.Lon, pb.lat, pb.lon)
+			if da == db {
+				continue
+			}
+			if sf.Desc {
+				if da > db {
+					return -1
+				}
+				return 1
+			}
+			if da < db {
+				return -1
+			}
+			return 1
+		}
+		if opt.Kind == FieldInt || opt.Kind == FieldFloat || opt.Kind == FieldTime {
+			av, aok := ix.sortNumericValueLocked(sf, a)
+			bv, bok := ix.sortNumericValueLocked(sf, b)
+			if !aok || !bok {
+				if aok == bok {
+					continue
+				}
+				if missingLess(aok, sf.Missing) {
+					return -1
+				}
+				return 1
 			}
 			if av == bv {
 				continue
 			}
 			if sf.Desc {
-				return av > bv
+				if av > bv {
+					return -1
+				}
+				return 1
 			}
-			return av < bv
+			if av < bv {
+				return -1
+			}
+			return 1
 		}
-		return a < b
+		av, aok := ix.sortStringValueLocked(sf, a)
+		bv, bok := ix.sortStringValueLocked(sf, b)
+		if !aok || !bok {
+			if aok == bok {
+				continue
+			}
+			if missingLess(aok, sf.Missing) {
+				return -1
+			}
+			return 1
+		}
+		if av == bv {
+			continue
+		}
+		if sf.Desc {
+			if av > bv {
+				return -1
+			}
+			return 1
+		}
+		if av < bv {
+			return -1
+		}
+		return 1
+	}
+	if a < b {
+		return -1
+	}
+	if a > b {
+		return 1
+	}
+	return 0
+}
+
+func (ix *Index) sortNumericValueLocked(sf SortField, id DocID) (float64, bool) {
+	vals := ix.docNumericValuesLocked(sf.Field, id)
+	if len(vals) == 0 {
+		return 0, false
+	}
+	best := vals[0]
+	for _, v := range vals[1:] {
+		if sf.Mode == "max" {
+			if v > best {
+				best = v
+			}
+		} else if v < best {
+			best = v
+		}
+	}
+	return best, true
+}
+
+func (ix *Index) sortStringValueLocked(sf SortField, id DocID) (string, bool) {
+	vals := ix.docStringValuesLocked(sf.Field, id)
+	if len(vals) == 0 {
+		return "", false
+	}
+	best := vals[0]
+	for _, v := range vals[1:] {
+		if sf.Mode == "max" {
+			if v > best {
+				best = v
+			}
+		} else if v < best {
+			best = v
+		}
+	}
+	return best, true
+}
+
+func (ix *Index) sortIDsLocked(ids []DocID, fields []SortField) {
+	sort.SliceStable(ids, func(i, j int) bool {
+		return ix.sortCompareLocked(ids[i], ids[j], fields, nil) < 0
 	})
 }
+
+// sortTopKLocked returns the first keep ids in sort order using a bounded
+// heap when keep << len(ids) instead of sorting every match.
+func (ix *Index) sortTopKLocked(ids []DocID, fields []SortField, keep int, scores map[DocID]float64) []DocID {
+	if keep <= 0 {
+		return nil
+	}
+	if keep >= len(ids) {
+		sort.SliceStable(ids, func(i, j int) bool {
+			return ix.sortCompareLocked(ids[i], ids[j], fields, scores) < 0
+		})
+		return ids
+	}
+	// Max-heap by sort order: root is the worst retained id.
+	heap := make([]DocID, 0, keep)
+	worse := func(a, b DocID) bool { return ix.sortCompareLocked(a, b, fields, scores) > 0 }
+	push := func(id DocID) {
+		heap = append(heap, id)
+		for c := len(heap) - 1; c > 0; {
+			parent := (c - 1) / 2
+			if !worse(heap[c], heap[parent]) {
+				break
+			}
+			heap[c], heap[parent] = heap[parent], heap[c]
+			c = parent
+		}
+	}
+	replaceWorst := func(id DocID) {
+		heap[0] = id
+		for parent := 0; ; {
+			left := parent*2 + 1
+			if left >= len(heap) {
+				return
+			}
+			worst := left
+			if right := left + 1; right < len(heap) && worse(heap[right], heap[left]) {
+				worst = right
+			}
+			if !worse(heap[worst], heap[parent]) {
+				return
+			}
+			heap[parent], heap[worst] = heap[worst], heap[parent]
+			parent = worst
+		}
+	}
+	for _, id := range ids {
+		if len(heap) < keep {
+			push(id)
+		} else if ix.sortCompareLocked(id, heap[0], fields, scores) < 0 {
+			replaceWorst(id)
+		}
+	}
+	sort.SliceStable(heap, func(i, j int) bool {
+		return ix.sortCompareLocked(heap[i], heap[j], fields, scores) < 0
+	})
+	return heap
+}
+
+func (ix *Index) sortScoredLocked(all []scoredDoc, fields []SortField, rp *resolvedPlan) {
+	scores := make(map[DocID]float64, len(all))
+	for _, sd := range all {
+		scores[sd.id] = sd.score
+	}
+	sort.SliceStable(all, func(i, j int) bool {
+		return ix.sortCompareLocked(all[i].id, all[j].id, fields, scores) < 0
+	})
+}
+
 func missingLess(present bool, policy string) bool {
 	if policy == "first" {
 		return !present
@@ -1153,36 +1729,7 @@ func missingLess(present bool, policy string) bool {
 }
 
 func (ix *Index) facetsLocked(bm *Bitmap, names []string) map[string][]FacetBucket {
-	if len(names) == 0 {
-		return nil
-	}
-	out := map[string][]FacetBucket{}
-	for _, field := range names {
-		counts := map[string]int{}
-		bm.Each(func(id DocID) bool {
-			if ix.isDeletedOrExpiredLocked(id) {
-				return true
-			}
-			if v, ok := ix.stringValue(field, id); ok {
-				counts[v]++
-			} else if n, ok := ix.numericValueLocked(field, id); ok {
-				counts[strconv.FormatFloat(n, 'f', -1, 64)]++
-			}
-			return true
-		})
-		buckets := make([]FacetBucket, 0, len(counts))
-		for v, c := range counts {
-			buckets = append(buckets, FacetBucket{Value: v, Count: c})
-		}
-		sort.Slice(buckets, func(i, j int) bool {
-			if buckets[i].Count == buckets[j].Count {
-				return buckets[i].Value < buckets[j].Value
-			}
-			return buckets[i].Count > buckets[j].Count
-		})
-		out[field] = buckets
-	}
-	return out
+	return ix.facetsWithOptionsLocked(bm, names, nil)
 }
 
 func (ix *Index) Stats() Stats {
@@ -1190,6 +1737,8 @@ func (ix *Index) Stats() Stats {
 	defer ix.mu.RUnlock()
 	s := Stats{Docs: int(ix.nextDocID - 1), DeletedDocs: ix.deleted.Count(), Fields: len(ix.fields), NumericCols: len(ix.numeric), StringCols: len(ix.strings)}
 	s.LiveDocs = ix.countLiveLocked(ix.live)
+	s.Closed = ix.closed
+	s.ReadOnly = ix.mappedRelease != nil
 	s.Segments = 1
 	s.Shards = 1
 	for name, v := range ix.vectors {
@@ -1231,15 +1780,16 @@ func (ix *Index) Analyze(field, text string) []AnalyzeToken {
 	ix.mu.RLock()
 	opt := ix.cfg.Schema.Fields[field]
 	ix.mu.RUnlock()
-	toks := analyzeWith(opt, text, nil)
+	toks := analyzeTokens(opt, text, false)
 	out := make([]AnalyzeToken, 0, len(toks))
-	for i, t := range toks {
-		out = append(out, AnalyzeToken{Term: t, Position: i})
+	for _, t := range toks {
+		out = append(out, AnalyzeToken{Term: t.Term, Position: t.Position, Start: t.Start, End: t.End})
 	}
 	return out
 }
 
 func (ix *Index) indexDocLocked(id DocID, doc Document) {
+	doc = flattenDoc(doc)
 	for _, sf := range ix.fieldList {
 		// The target field owns indexing for an explicit identical-text alias.
 		// Indexing both names would double term frequency and document length.
@@ -1251,21 +1801,51 @@ func (ix *Index) indexDocLocked(id DocID, doc Document) {
 		if !ok || v == nil {
 			continue
 		}
-		fi.exists.AddUnsafe(id)
 
-		// Numeric/time fields are stored in columnar maps directly. Avoid converting
-		// them to strings and indexing a unique term bitmap for every value; range
-		// and exact numeric matching use the numeric column.
-		if opt.Kind == FieldInt || opt.Kind == FieldFloat || opt.Kind == FieldTime {
-			n, ok := toFloat(v)
-			if opt.Kind == FieldTime && opt.TimeFormat != "" {
-				if raw, isString := v.(string); isString {
-					parsed, err := parseTemporalValue(raw, opt.TimeFormat)
-					n, ok = float64(parsed), err == nil
+		// Geo fields store a point only.
+		if opt.Kind == FieldGeo {
+			if pt, ok := parseGeoValue(v); ok {
+				fi.exists.AddUnsafe(id)
+				ix.setGeoLocked(field, id, pt)
+				if sf.stringsCol != nil {
+					ix.setStringColumnLocked(field, id, valueString(v))
 				}
 			}
-			if ok {
-				ix.setNumericLocked(field, id, n)
+			continue
+		}
+
+		// Numeric/time fields are stored in columnar form directly. Exists
+		// is marked only for present, valid, finite values.
+		if opt.Kind == FieldInt || opt.Kind == FieldFloat || opt.Kind == FieldTime {
+			nums := ix.numScratch[:0]
+			for _, e := range ix.sliceValuesInto(v) {
+				if str, isStr := e.(string); isStr && str == "" {
+					continue
+				}
+				n, ok := toFloatScalar(e)
+				if opt.Kind == FieldTime && opt.TimeFormat != "" {
+					if raw, isString := e.(string); isString {
+						parsed, err := parseTemporalValue(raw, opt.TimeFormat)
+						n, ok = float64(parsed), err == nil
+					}
+				}
+				if ok && !math.IsNaN(n) && !math.IsInf(n, 0) {
+					nums = append(nums, n)
+				}
+			}
+			ix.numScratch = nums
+			if len(nums) > 0 {
+				fi.exists.AddUnsafe(id)
+				ix.setNumericLocked(field, id, nums[0])
+				if len(nums) > 1 {
+					if ix.multiNums == nil {
+						ix.multiNums = map[string]map[DocID][]float64{}
+					}
+					if ix.multiNums[field] == nil {
+						ix.multiNums[field] = map[DocID][]float64{}
+					}
+					ix.multiNums[field][id] = append([]float64(nil), nums...)
+				}
 				if opt.Kind == FieldTime && sf.stringsCol != nil {
 					if raw, ok := v.(string); ok && raw != "" {
 						if opt.TimeFormat != "" {
@@ -1287,79 +1867,98 @@ func (ix *Index) indexDocLocked(id DocID, doc Document) {
 
 		// Vector fields are stored as vectors only. Do not stringify the slice.
 		if opt.Kind == FieldVector || opt.Dim > 0 {
-			if vec, ok := toVector(v); ok {
+			if vec, ok := toVector(v); ok && len(vec) > 0 {
+				fi.exists.AddUnsafe(id)
 				ix.addVectorLocked(field, id, vec)
 			}
 			continue
 		}
 
 		ix.valScratch = valuesInto(v, ix.valScratch)
-		vals := ix.valScratch
-		first := true
+		ix.valScratch2 = append(ix.valScratch2[:0], ix.valScratch...)
+		vals := ix.valScratch2
+		nonEmpty := vals[:0]
 		for _, raw := range vals {
+			if strings.TrimSpace(raw) != "" {
+				nonEmpty = append(nonEmpty, raw)
+			}
+		}
+		vals = nonEmpty
+		if len(vals) == 0 {
+			continue
+		}
+		fi.exists.AddUnsafe(id)
+		if len(vals) > 1 {
+			if ix.multiStrings == nil {
+				ix.multiStrings = map[string]map[DocID][]string{}
+			}
+			if ix.multiStrings[field] == nil {
+				ix.multiStrings[field] = map[DocID][]string{}
+			}
+			ix.multiStrings[field][id] = append([]string(nil), vals...)
+		}
+		posBase := 0
+		for vi, raw := range vals {
 			val := normalizeStringByKind(sf.special, raw, opt.Lowercase)
 			if val == "" {
 				continue
 			}
-			if first {
+			if vi == 0 {
 				if sf.stringsCol != nil {
 					ix.setStringColumnLocked(sf.name, id, raw)
 				}
-				if sf.special == specialIP {
-					if ip := net.ParseIP(val); ip != nil {
-						if v4 := ip.To4(); v4 != nil {
-							if ix.ip4[field] == nil {
-								ix.ip4[field] = make(map[DocID]uint32, ix.cfg.InitialCapacity)
-							}
-							ix.ip4[field][id] = uint32(v4[0])<<24 | uint32(v4[1])<<16 | uint32(v4[2])<<8 | uint32(v4[3])
-							ix.ip4Dirty[field] = true
-						}
+				// CIDR support is data-driven: any keyword value that is an
+				// IPv4 address is indexed for CIDR queries. No field-name magic.
+				if ip, ok := parseIPv4(val); ok {
+					if ix.ip4[field] == nil {
+						ix.ip4[field] = make(map[DocID]uint32, ix.cfg.InitialCapacity)
 					}
+					ix.ip4[field][id] = ip
+					ix.ip4Dirty[field] = true
 				}
 				if sf.special == specialDomain {
 					ix.scratch = suffixes(val, ix.scratch)
-					for _, s := range ix.scratch {
-						addPosting(fi.suffix, fi.suffixOne, s, id, fi.capHint)
+					for _, sfx := range ix.scratch {
+						addPosting(fi.suffix, fi.suffixOne, sfx, id, fi.capHint)
 					}
 				}
-				first = false
 			}
 			if opt.StoredOnly {
 				continue
 			}
-			if opt.Lookup || opt.Kind == FieldKeyword || opt.Kind == FieldBool || opt.Kind == FieldInt || opt.Kind == FieldFloat || opt.Kind == FieldTime {
+			if opt.Lookup || opt.Kind == FieldKeyword || opt.Kind == FieldBool {
 				if opt.Unique {
 					fi.putUnique(val, id, sf.opt.Fuzzy)
-				} else if opt.Kind != FieldInt && opt.Kind != FieldFloat && opt.Kind != FieldTime {
+				} else if opt.Kind == FieldKeyword || opt.Kind == FieldBool {
 					addTerm(fi, val, id, opt.Fuzzy)
 				}
 			}
-			if opt.Kind == FieldText || opt.Indexed {
-				if sf.analyzeFn != nil && atomic.LoadInt32(&noSynonyms) != 0 {
-					ix.tokens = sf.analyzeFn(val, ix.tokens)
-				} else {
-					ix.tokens = analyzeWith(opt, val, ix.tokens)
-				}
-				for pos, t := range ix.tokens {
-					addTerm(fi, t, id, opt.Fuzzy)
-					if opt.Kind == FieldText || opt.Phrase {
-						addPos(fi, t, id, uint32(pos))
+			if opt.Kind == FieldText || opt.Indexed && opt.Kind != FieldKeyword {
+				toks := analyzeTokens(opt, val, false)
+				terms := make([]string, len(toks))
+				seen := map[string]bool{}
+				for i, t := range toks {
+					terms[i] = t.Term
+					addTerm(fi, t.Term, id, opt.Fuzzy)
+					if opt.Phrase {
+						addPos(fi, t.Term, id, uint32(posBase+t.Position))
 					}
-					if !sf.noDerived {
-						ix.indexDerivedLocked(fi, opt, t, id)
+					if !sf.noDerived && !seen[t.Term] {
+						seen[t.Term] = true
+						ix.indexDerivedLocked(fi, opt, t.Term, id)
 					}
 				}
-				ix.recordTextStatsLocked(fi, id, ix.tokens)
+				ix.recordTextStatsLocked(fi, id, terms)
 				if opt.Phrase {
-					addPhrases(fi, ix.tokens, id)
+					addPhrases(fi, terms, id)
+				}
+				if len(toks) > 0 {
+					// Position gap between values: phrases never match
+					// across array elements.
+					posBase += toks[len(toks)-1].Position + 100
 				}
 			} else if !sf.noDerived {
 				ix.indexDerivedLocked(fi, opt, val, id)
-			}
-		}
-		if opt.Kind == FieldVector || opt.Dim > 0 {
-			if vec, ok := toVector(v); ok {
-				ix.addVectorLocked(field, id, vec)
 			}
 		}
 		if opt.TTLField {
@@ -1368,7 +1967,17 @@ func (ix *Index) indexDocLocked(id DocID, doc Document) {
 			}
 		}
 	}
+	// Compound keys and generic/tuple composites are updated on the Upsert
+	// path, not only from source ingestion.
+	for key, fields := range ix.compounds {
+		if val, ok := ix.compoundValueForDoc(fields, doc); ok {
+			addTerm(ix.compoundIndexes[key], val, id, false)
+		}
+	}
+	ix.updateGenericCompositesFromDoc(id, doc)
+	ix.updateTupleCompositeFromDoc(id, doc)
 }
+
 func (ix *Index) indexDerivedLocked(fi *fieldIndex, opt FieldOptions, val string, id DocID) {
 	if opt.Prefix {
 		ix.scratch = prefixesBounded(val, opt.MinPrefix, opt.MaxPrefix, ix.scratch)
@@ -1428,6 +2037,7 @@ func addTerm(fi *fieldIndex, term string, id DocID, fuzzy bool) {
 	if term == "" {
 		return
 	}
+	fi.gen++
 	if len(fi.patternCache) > 0 {
 		fi.patternCacheMu.Lock()
 		fi.patternCache = nil
@@ -1463,7 +2073,7 @@ func addPosting(m map[string]*Bitmap, one map[string]DocID, term string, id DocI
 			return
 		}
 		// Do not pre-size every promoted posting to the whole index capacity.
-		// High-cardinality sparse terms dominate charge-master style indexes; a
+		// High-cardinality sparse terms dominate catalog style indexes; a
 		// dense cap-sized bitmap per repeated term can consume many GB. Let the
 		// bitmap grow only as far as the actual document ids it receives.
 		b := NewBitmap()
@@ -1486,6 +2096,12 @@ func addPos(fi *fieldIndex, term string, id DocID, pos uint32) {
 }
 func addPhrases(fi *fieldIndex, toks []string, id DocID) {
 	if fi.phrases == nil {
+		return
+	}
+	// The n-gram accelerator is only worth its memory/indexing cost on
+	// short fields (titles, names). Long fields use positional phrase
+	// validation, which is correct without ~3 postings per token.
+	if len(toks) > 16 {
 		return
 	}
 	// Index short exact phrases because they dominate search-as-you-type and common phrase queries.
@@ -1521,7 +2137,7 @@ func (ix *Index) termBitmap(field, value string) *Bitmap {
 	if fi == nil {
 		return NewBitmap()
 	}
-	val := normalizeSpecialString(field, value, opt.Lowercase)
+	val := normalizeStringByKind(specialFromNormalize(opt.Normalize), value, opt.Lowercase)
 	if did, ok := fi.unique[val]; ok && !ix.deleted.Has(did) {
 		r := NewBitmap()
 		r.Add(did)
@@ -1551,7 +2167,12 @@ func (ix *Index) prefixBitmapWithin(field, value string, candidates *Bitmap) *Bi
 		ix.mu.RUnlock()
 		return NewBitmap()
 	}
-	val := normalize(value, opt.Lowercase)
+	val := foldString(normalize(value, opt.Lowercase), opt.Lowercase)
+	if ix.isTextField(field) {
+		if toks := analyzeQueryTokens(opt, value); len(toks) > 0 {
+			val = toks[len(toks)-1].Term
+		}
+	}
 	if did := fi.prefixOne[val]; did != 0 && !ix.deleted.Has(did) {
 		r := NewBitmap()
 		if candidates == nil || candidates.Has(did) {
@@ -1569,16 +2190,17 @@ func (ix *Index) prefixBitmapWithin(field, value string, candidates *Bitmap) *Bi
 		ix.mu.RUnlock()
 		return b
 	}
-	if opt.Kind == FieldText && val != "" {
-		ix.mu.RUnlock()
-		matched := ix.textTermPatternBitmap(field, val, strings.HasPrefix, true)
-		if candidates != nil {
-			matched = candidates.Clone().AndInPlace(matched)
-		}
-		return matched
-	}
 	ix.mu.RUnlock()
-	return NewBitmap()
+	if val == "" {
+		return NewBitmap()
+	}
+	// No derived prefix postings (or prefix shorter than MinPrefix):
+	// dictionary range scan instead of silently returning empty.
+	matched := ix.textTermPatternBitmap(field, val, strings.HasPrefix, true)
+	if candidates != nil {
+		matched = candidates.Clone().AndInPlace(matched)
+	}
+	return matched
 }
 func (ix *Index) suffixBitmap(field, value string) *Bitmap {
 	ix.mu.RLock()
@@ -1588,7 +2210,7 @@ func (ix *Index) suffixBitmap(field, value string) *Bitmap {
 		ix.mu.RUnlock()
 		return NewBitmap()
 	}
-	val := normalize(value, opt.Lowercase)
+	val := foldString(normalize(value, opt.Lowercase), opt.Lowercase)
 	if did := fi.suffixOne[val]; did != 0 && !ix.deleted.Has(did) {
 		r := NewBitmap()
 		r.Add(did)
@@ -1600,12 +2222,11 @@ func (ix *Index) suffixBitmap(field, value string) *Bitmap {
 		ix.mu.RUnlock()
 		return b
 	}
-	if opt.Kind == FieldText && val != "" {
-		ix.mu.RUnlock()
-		return ix.textTermPatternBitmap(field, val, strings.HasSuffix, false)
-	}
 	ix.mu.RUnlock()
-	return NewBitmap()
+	if val == "" {
+		return NewBitmap()
+	}
+	return ix.textTermPatternBitmap(field, val, strings.HasSuffix, false)
 }
 func (ix *Index) ngramBitmap(field, value string) *Bitmap {
 	ix.mu.RLock()
@@ -1615,10 +2236,23 @@ func (ix *Index) ngramBitmap(field, value string) *Bitmap {
 		ix.mu.RUnlock()
 		return NewBitmap()
 	}
-	value = normalize(value, opt.Lowercase)
-	if opt.Kind == FieldText && !opt.Ngram && value != "" {
+	value = foldString(normalize(value, opt.Lowercase), opt.Lowercase)
+	if value == "" {
 		ix.mu.RUnlock()
-		return ix.textTermPatternBitmap(field, value, strings.Contains, false)
+		return NewBitmap()
+	}
+	if !opt.Ngram {
+		ix.mu.RUnlock()
+		// Dictionary substring scan: exact by construction.
+		return ix.dictPatternBitmap(field, func(t string) bool { return strings.Contains(t, value) }, 10000)
+	}
+	minGram := opt.MinGram
+	if minGram <= 0 {
+		minGram = 2
+	}
+	if len([]rune(value)) < minGram {
+		ix.mu.RUnlock()
+		return ix.dictPatternBitmap(field, func(t string) bool { return strings.Contains(t, value) }, 10000)
 	}
 	gs := grams(value, opt.MinGram, opt.MaxGram, nil)
 	var r *Bitmap
@@ -1639,11 +2273,14 @@ func (ix *Index) ngramBitmap(field, value string) *Bitmap {
 			r = r.AndInPlace(b)
 		}
 	}
+	ix.mu.RUnlock()
 	if r == nil {
-		ix.mu.RUnlock()
 		return NewBitmap()
 	}
-	ix.mu.RUnlock()
+	// N-gram intersection can false-positive; verify the substring.
+	if len([]rune(value)) > minGram {
+		r = ix.verifyContains(field, value, r)
+	}
 	return r
 }
 
@@ -1971,29 +2608,53 @@ func boundFloat(inclusive, exclusive any, _ bool) (float64, bool, bool) {
 	return 0, false, true
 }
 func (ix *Index) fuzzyBitmap(field, value string, dist, limit int) *Bitmap {
-	ix.mu.RLock()
-	defer ix.mu.RUnlock()
+	return ix.fuzzyBitmapOpts(field, value, fuzzyOptions{dist: dist, limit: limit, transpositions: true})
+}
+
+func (ix *Index) fuzzyBitmapOpts(field, value string, opts fuzzyOptions) *Bitmap {
 	opt := ix.cfg.Schema.Fields[field]
-	fi := ix.fields[field]
-	if fi == nil {
-		return NewBitmap()
+	v := foldString(normalize(value, opt.Lowercase), opt.Lowercase)
+	if ix.isTextField(field) {
+		if toks := analyzeQueryTokens(opt, value); len(toks) > 0 {
+			v = toks[0].Term
+		}
 	}
-	value = normalize(value, opt.Lowercase)
-	if value == "" {
+	if v == "" {
 		return NewBitmap()
 	}
 	r := NewBitmap()
-	fi.eachFuzzy(value, dist, limit, func(term string) {
-		if id := fi.unique[term]; id != 0 {
-			r.Add(id)
-			return
+	ix.mu.RLock()
+	fi := ix.fields[field]
+	if fi == nil {
+		ix.mu.RUnlock()
+		return r
+	}
+	hasFuzzyIndex := len(fi.fuzzyTerms) > 0
+	if hasFuzzyIndex {
+		fi.eachFuzzyOpts(v, opts, func(term string, _ int) {
+			r = ix.addTermPostingsLocked(fi, term, r)
+		})
+	}
+	ix.mu.RUnlock()
+	if !hasFuzzyIndex {
+		// No fuzzy term index configured: dictionary scan fallback.
+		d := opts.effectiveDist(v)
+		limit := opts.limit
+		if limit <= 0 {
+			limit = 256
 		}
-		if did := fi.termOne[term]; did != 0 {
-			r.Add(did)
-		} else if b := fi.terms[term]; b != nil {
-			r = r.OrInPlace(b)
+		terms := ix.dictTermsMatching(field, func(t string) bool {
+			return fuzzyTermMatch(t, v, opts, d)
+		}, limit)
+		ix.mu.RLock()
+		fi = ix.fields[field]
+		if fi != nil {
+			for _, term := range terms {
+				r = ix.addTermPostingsLocked(fi, term, r)
+			}
 		}
-	})
+		ix.mu.RUnlock()
+	}
 	return r
 }
 
@@ -2013,21 +2674,12 @@ func normalizeStringByKind(kind specialNormalizer, raw string, lower bool) strin
 	}
 }
 
+// normalizeSpecialString is retained for callers that only have a field
+// name; it applies no name-based magic, only trim/lowercase/folding.
+// Explicit normalizers are applied via normalizeStringByKind with
+// FieldOptions.Normalize.
 func normalizeSpecialString(field, s string, lower bool) string {
-	s = normalize(s, lower)
-	lf := strings.ToLower(field)
-	switch {
-	case strings.Contains(lf, "email"):
-		return normalizeEmail(s)
-	case strings.Contains(lf, "phone") || strings.Contains(lf, "mobile"):
-		return normalizePhone(s)
-	case strings.Contains(lf, "domain") || strings.Contains(lf, "host"):
-		return normalizeDomain(s)
-	case strings.Contains(lf, "url") || strings.Contains(lf, "uri"):
-		return normalizeURL(s)
-	default:
-		return s
-	}
+	return foldString(normalize(s, lower), lower)
 }
 
 func toVector(v any) ([]float64, bool) {
@@ -2063,6 +2715,10 @@ func toVector(v any) ([]float64, bool) {
 
 func valuesInto(v any, dst []string) []string {
 	dst = dst[:0]
+	return appendValues(dst, v)
+}
+
+func appendValues(dst []string, v any) []string {
 	switch x := v.(type) {
 	case string:
 		return append(dst, x)
@@ -2070,9 +2726,21 @@ func valuesInto(v any, dst []string) []string {
 		return append(dst, x...)
 	case []any:
 		for _, e := range x {
-			dst = append(dst, fmt.Sprint(e))
+			dst = appendValues(dst, e)
 		}
 		return dst
+	case map[string]any:
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			dst = appendValues(dst, x[k])
+		}
+		return dst
+	case Document:
+		return appendValues(dst, map[string]any(x))
 	case int:
 		return append(dst, strconv.Itoa(x))
 	case int64:
@@ -2083,6 +2751,8 @@ func valuesInto(v any, dst []string) []string {
 		return append(dst, strconv.FormatBool(x))
 	case time.Time:
 		return append(dst, x.Format(time.RFC3339))
+	case nil:
+		return dst
 	default:
 		return append(dst, fmt.Sprint(v))
 	}
@@ -2159,9 +2829,80 @@ func cloneDoc(d Document) Document {
 	}
 	c := make(Document, len(d))
 	for k, v := range d {
-		c[k] = v
+		c[k] = deepCloneValue(v)
 	}
 	return c
+}
+
+func deepCloneValue(v any) any {
+	switch x := v.(type) {
+	case Document:
+		return cloneDoc(x)
+	case map[string]any:
+		c := make(map[string]any, len(x))
+		for k, e := range x {
+			c[k] = deepCloneValue(e)
+		}
+		return c
+	case []any:
+		c := make([]any, len(x))
+		for i, e := range x {
+			c[i] = deepCloneValue(e)
+		}
+		return c
+	case []string:
+		return append([]string(nil), x...)
+	case []float64:
+		return append([]float64(nil), x...)
+	case []int:
+		return append([]int(nil), x...)
+	case []int64:
+		return append([]int64(nil), x...)
+	default:
+		return v
+	}
+}
+
+// flattenDoc expands nested objects into dot-path entries (a.b) and
+// returns the document to index. The input is not mutated when it has no
+// nested objects.
+func flattenDoc(doc Document) Document {
+	nested := false
+	for _, v := range doc {
+		switch v.(type) {
+		case map[string]any, Document:
+			nested = true
+		}
+	}
+	if !nested {
+		return doc
+	}
+	out := make(Document, len(doc)*2)
+	var walk func(prefix string, v any)
+	walk = func(prefix string, v any) {
+		switch x := v.(type) {
+		case map[string]any:
+			for k, e := range x {
+				walk(prefix+"."+k, e)
+			}
+		case Document:
+			for k, e := range x {
+				walk(prefix+"."+k, e)
+			}
+		default:
+			if _, exists := out[prefix]; !exists {
+				out[prefix] = v
+			}
+		}
+	}
+	for k, v := range doc {
+		out[k] = v
+		switch v.(type) {
+		case map[string]any, Document:
+			walk(k, v)
+		}
+	}
+	return out
 }
 func dir(p string) string {
 	i := strings.LastIndexByte(p, '/')
@@ -2240,19 +2981,26 @@ func (ix *Index) ReplayWAL(path string) error {
 	var previous uint64
 	rd := bufio.NewReader(f)
 	lineNo := 0
+	var offset int64
 	for {
 		line, err := rd.ReadBytes('\n')
+		lineStart := offset
+		offset += int64(len(line))
 		if len(line) > 0 {
 			lineNo++
+			// A torn final record (crash mid-append, no trailing newline)
+			// was never acknowledged: tolerate it even in strict mode.
+			// Malformed complete records still fail strict recovery.
+			tornTail := err == io.EOF && line[len(line)-1] != '\n'
 			var r walRecord
 			dec := json.NewDecoder(bytes.NewReader(line))
 			dec.UseNumber()
 			if e := dec.Decode(&r); e != nil || !json.Valid(line) {
-				if ix.cfg.StrictRecovery {
+				if ix.cfg.StrictRecovery && !tornTail {
 					return fmt.Errorf("wal replay %s:%d: malformed record", path, lineNo)
 				}
 			} else if r.CRC != 0 && walCRC(r) != r.CRC {
-				if ix.cfg.StrictRecovery {
+				if ix.cfg.StrictRecovery && !tornTail {
 					return fmt.Errorf("wal replay %s:%d: checksum mismatch", path, lineNo)
 				}
 			} else {
@@ -2283,9 +3031,17 @@ func (ix *Index) ReplayWAL(path string) error {
 			}
 		}
 		if err == io.EOF {
-			// Separate a torn final record from the next successful append.
-			if len(line) > 0 && ix.wal != nil && ix.wal.Name() == path {
-				if _, e := ix.wal.Write([]byte{'\n'}); e != nil {
+			// Truncate a torn final record so it cannot become a
+			// malformed complete record on the next replay.
+			if len(line) > 0 && line[len(line)-1] != '\n' {
+				if ix.wal != nil && ix.wal.Name() == path {
+					if e := ix.wal.Truncate(lineStart); e != nil {
+						return e
+					}
+					if _, e := ix.wal.Seek(0, io.SeekEnd); e != nil {
+						return e
+					}
+				} else if e := os.Truncate(path, lineStart); e != nil {
 					return e
 				}
 			}
@@ -2306,7 +3062,18 @@ type snapshot struct {
 	Dump    *persistentDump     `json:"dump,omitempty"`
 }
 
+// SaveSnapshot writes a checksummed, compressed snapshot envelope.
+// LoadSnapshot reads it back; pre-envelope JSON snapshots require
+// Config.AllowLegacySnapshot (migration only).
 func (ix *Index) SaveSnapshot(path string) error {
+	return ix.SaveSnapshotEnveloped(context.Background(), path)
+}
+
+func (ix *Index) LoadSnapshot(path string) error {
+	return ix.LoadSnapshotEnveloped(context.Background(), path, ix.cfg.AllowLegacySnapshot)
+}
+
+func (ix *Index) saveSnapshotJSON(path string) error {
 	ix.snapshotMu.Lock()
 	defer ix.snapshotMu.Unlock()
 	ix.mu.RLock()
@@ -2341,7 +3108,7 @@ func (ix *Index) SaveSnapshot(path string) error {
 	}
 	return syncDir(dir(path))
 }
-func (ix *Index) LoadSnapshot(path string) error {
+func (ix *Index) loadSnapshotJSON(path string) error {
 	f, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {

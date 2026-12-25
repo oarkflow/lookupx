@@ -2,7 +2,7 @@ SHELL := /bin/bash
 
 ROWS ?= 100000
 LOOPS ?= 1000
-FIELDS ?= field_a,field_b,field_c
+FIELDS ?= sku,title,body,category,price
 BENCH_DIR ?= benchdata
 DATASET := $(BENCH_DIR)/dataset.jsonl
 QUERIES := $(BENCH_DIR)/queries.jsonl
@@ -12,31 +12,27 @@ LOOKUPX_DISK_DIR ?= $(BENCH_DIR)/lookupx-disk-store
 LUCENE_RESULT ?= $(BENCH_DIR)/lucene-result.json
 ELASTIC_URL ?= http://localhost:9200
 ELASTIC_RESULT ?= $(BENCH_DIR)/elasticsearch-result.json
+ZIP ?= lookupx.zip
 
-.PHONY: help test bench bench-scale verify-search run example zip \
-	install-macos-tools install-mvn check-java check-mvn \
+.PHONY: help test bench bench-scale verify verify-search run example zip \
+	install-mvn check-java check-mvn \
 	benchdata bench-lookupx bench-lookupx-disk bench-lucene bench-elasticsearch \
-	bench-compare bench-compare-disk bench-compare-elasticsearch bench-clean
+	bench-compare bench-compare-disk bench-compare-elasticsearch bench-verify bench-clean
 
 help:
 	@echo "LookupX targets"
 	@echo "  make test                 Run Go tests"
-	@echo "  make bench                Run Go indexing/search benchmarks"
-	@echo "  make bench-scale          Measure cached serving at 1, 8, 32 and 64 clients"
-	@echo "  make verify-search        Run tests, allocation checks, race detector and vet"
-	@echo "  make install-mvn          Install Maven on macOS via Homebrew when missing"
-	@echo "  make benchdata ROWS=100000 FIELDS=term,group_id,date_key"
-	@echo "  make bench-lookupx        Run LookupX benchmark using shared JSONL data (in-memory)"
-	@echo "  make bench-lookupx-disk   Run LookupX benchmark persisted to and served from disk"
-	@echo "  make bench-lucene         Run Lucene benchmark using same JSONL data"
-	@echo "  make bench-elasticsearch  Run Elasticsearch benchmark using same JSONL data (ELASTIC_URL=...)"
-	@echo "  make bench-compare-elasticsearch  Run LookupX and Elasticsearch on the same generated data"
-	@echo "  make bench-compare        Generate data, run LookupX (in-memory) and Lucene, save JSON results"
-	@echo "  make bench-compare-disk   Generate data, run LookupX (disk-backed) and Lucene, save JSON results"
+	@echo "  make verify               gofmt check + vet + tests + race detector"
+	@echo "  make example              Run examples/basic (embedded quick start)"
+	@echo "  make run                  Start the server (needs .env, see .env.example)"
+	@echo "  make bench                Go benchmarks, -benchmem -count=3 (compare with benchstat)"
+	@echo "  make benchdata            Generate generic Zipf corpus (ROWS=100000)"
+	@echo "  make bench-compare        LookupX (memory) + Lucene on shared corpus"
+	@echo "  make bench-compare-disk   LookupX (persisted/reopened) + Lucene"
+	@echo "  make bench-verify         Verify top-K IDs match between runners (required)"
+	@echo "  make bench-elasticsearch  Elasticsearch runner (ELASTIC_URL=...)"
+	@echo "  make zip                  Allowlist ZIP (no secrets/local state)"
 	@echo "  make bench-clean          Remove generated benchmark data/results"
-
-# Backward-compatible alias.
-install-macos-tools: install-mvn
 
 install-mvn:
 	@set -euo pipefail; \
@@ -62,11 +58,11 @@ install-mvn:
 check-java:
 	@set -euo pipefail; \
 	if ! command -v java >/dev/null 2>&1; then \
-		echo "Java 17+ is required for the Lucene benchmark." >&2; \
+		echo "Java 21+ is required for the Lucene 10.x benchmark." >&2; \
 		if [[ "$$(uname -s)" == "Darwin" ]] && command -v brew >/dev/null 2>&1; then \
-			echo "Install it with: brew install openjdk@17" >&2; \
+			echo "Install it with: brew install openjdk@21" >&2; \
 		else \
-			echo "Install Java 17+ for your OS and rerun." >&2; \
+			echo "Install Java 21+ for your OS and rerun." >&2; \
 		fi; \
 		exit 1; \
 	fi; \
@@ -74,13 +70,8 @@ check-java:
 
 check-mvn: install-mvn
 
-$(DATASET):
-	@mkdir -p $(BENCH_DIR)
-	go run ./cmd/benchgen -rows $(ROWS) -out $(BENCH_DIR) -fields $(FIELDS)
-	@echo "Generated: $(DATASET) and $(QUERIES)"
-
-$(QUERIES): $(DATASET)
-	@if [[ ! -f "$@" ]]; then go run ./cmd/benchgen -rows $(ROWS) -out $(BENCH_DIR) -fields $(FIELDS); fi
+$(DATASET) $(QUERIES):
+	python3 bench/gencorpus.py --rows $(ROWS) --out $(BENCH_DIR)
 
 benchdata: $(DATASET) $(QUERIES)
 
@@ -112,16 +103,14 @@ bench-compare: benchdata
 	$(MAKE) bench-lucene ROWS=$(ROWS) LOOPS=$(LOOPS) FIELDS=$(FIELDS) BENCH_DIR=$(BENCH_DIR)
 	@echo "LookupX result: $(LOOKUPX_RESULT)"
 	@echo "Lucene result:  $(LUCENE_RESULT)"
+	@echo "Now run: make bench-verify"
 
-# Like bench-compare, but LookupX persists its index to disk and serves
-# queries from a freshly reopened, mmap-backed copy instead of the
-# in-memory index it just built, for a like-for-like comparison against
-# Lucene's on-disk index.
 bench-compare-disk: benchdata
 	$(MAKE) bench-lookupx-disk ROWS=$(ROWS) LOOPS=$(LOOPS) FIELDS=$(FIELDS) BENCH_DIR=$(BENCH_DIR) LOOKUPX_DISK_RESULT=$(LOOKUPX_DISK_RESULT) LOOKUPX_DISK_DIR=$(LOOKUPX_DISK_DIR)
 	$(MAKE) bench-lucene ROWS=$(ROWS) LOOPS=$(LOOPS) FIELDS=$(FIELDS) BENCH_DIR=$(BENCH_DIR)
 	@echo "LookupX (disk) result: $(LOOKUPX_DISK_RESULT)"
 	@echo "Lucene result:         $(LUCENE_RESULT)"
+	@echo "Now run: make bench-verify LOOKUPX_RESULT=$(LOOKUPX_DISK_RESULT)"
 
 bench-compare-elasticsearch: benchdata
 	$(MAKE) bench-lookupx ROWS=$(ROWS) LOOPS=$(LOOPS) FIELDS=$(FIELDS) BENCH_DIR=$(BENCH_DIR)
@@ -129,30 +118,53 @@ bench-compare-elasticsearch: benchdata
 	@echo "LookupX result:       $(LOOKUPX_RESULT)"
 	@echo "Elasticsearch result: $(ELASTIC_RESULT)"
 
+bench-verify:
+	python3 bench/verify.py $(LOOKUPX_RESULT) $(LUCENE_RESULT)
+
 bench-clean:
 	rm -rf $(BENCH_DIR)
 
 test:
 	go test ./...
 
+# Go micro-benchmarks. -count=3 so benchstat can report variance:
+#   make bench > old.txt; make bench > new.txt; benchstat old.txt new.txt
 bench:
-	go test ./pkg -run '^$$' -bench '^BenchmarkIndexing$$' -benchmem -benchtime=1000x
-	go test ./pkg -run '^$$' -bench '^Benchmark(Search|PartitionServing|ConfiguredChargeLookup)$$' -benchmem -benchtime=200ms
+	go test ./pkg -run '^$$' -bench . -benchmem -count=3
 
 SCALE_ROWS ?= 10000,100000,1000000,2000000
 bench-scale:
 	LOOKUPX_SCALE_ROWS='$(SCALE_ROWS)' go test ./pkg -run '^$$' -bench '^BenchmarkPartitionConcurrency$$' -benchmem -benchtime=512x -timeout=10m
 
-verify-search:
+verify:
+	@out="$$(gofmt -l .)"; if [ -n "$$out" ]; then echo "gofmt needed:"; echo "$$out"; exit 1; fi
+	go vet ./...
 	go test -count=1 ./...
 	go test -race -count=1 ./...
-	go vet ./...
+
+# Backward-compatible alias.
+verify-search: verify
 
 run:
-	go run ./cmd/lookupx
+	go run ./cmd/lookupx serve -addr 127.0.0.1:8089
 
 example:
 	go run ./examples/basic
 
+# Allowlist packaging: only named public paths are included, and secret /
+# local-state patterns are excluded even inside them. Never ship .env,
+# keys, data, benchmark output, or tooling state.
 zip:
-	cd .. && zip -r lookupx.zip lookupx -x 'lookupx/data/*' 'lookupx/benchdata/*'
+	rm -f $(ZIP)
+	zip -r $(ZIP) \
+		LICENSE README.md CHANGELOG.md ROADMAP.md BENCHMARKS.md \
+		SECURITY.md CONTRIBUTING.md CODE_OF_CONDUCT.md \
+		.env.example .gitignore .goreleaser.yml .golangci.yml \
+		Dockerfile docker-compose.yml Makefile go.mod go.sum web_embed.go \
+		.github cmd pkg web config deploy docs examples bench sdk \
+		-x '.env' '*/.env' '*.pem' '*.key' 'data/*' 'benchdata/*' '*/target/*' 'target/*' \
+		   '.claude/*' '*/.claude/*' '__MACOSX/*' '*/__MACOSX/*' \
+		   '*.zip' 'lookupx' 'lookupx.exe' '*.test' 'coverage.out' \
+		   '.DS_Store' '*/.DS_Store'
+	@echo "Wrote $(ZIP)"
+	@unzip -l $(ZIP) | tail -1

@@ -1,4 +1,4 @@
-package pkg
+package lookupx
 
 import (
 	"context"
@@ -123,12 +123,12 @@ func TestPostgresShapedDatasourceLookupReturnsSelectedRecord(t *testing.T) {
 	columns := []fakeColSpec{
 		{name: "id", dbType: "BIGINT"},
 		{name: "ld", dbType: "TEXT"},
-		{name: "cpt_code", dbType: "TEXT"},
-		{name: "work_item", dbType: "INT8"},
+		{name: "product_code", dbType: "TEXT"},
+		{name: "owner", dbType: "INT8"},
 		{name: "effective_date", dbType: "TIMESTAMPTZ"},
 		{name: "end_effective_date", dbType: "TIMESTAMPTZ"},
-		{name: "charge_type", dbType: "TEXT"},
-		{name: "charge_amt", dbType: "NUMERIC"},
+		{name: "price_type", dbType: "TEXT"},
+		{name: "price_amt", dbType: "NUMERIC"},
 		{name: "provider_category", dbType: "TEXT"},
 		{name: "patient_status", dbType: "INT4"},
 	}
@@ -139,7 +139,7 @@ func TestPostgresShapedDatasourceLookupReturnsSelectedRecord(t *testing.T) {
 	}
 	db := openFakeDB(t, &fakeDataset{cols: columns, rows: [][]driver.Value{row}})
 	ix, src, err := AutoSQLQuery(context.Background(), Config{}, db,
-		"SELECT id, ld, cpt_code, work_item, effective_date, end_effective_date, charge_type, charge_amt, provider_category, patient_status FROM charge_master",
+		"SELECT id, ld, product_code, owner, effective_date, end_effective_date, price_type, price_amt, provider_category, patient_status FROM catalog",
 		nil, "id", "")
 	if err != nil {
 		t.Fatal(err)
@@ -147,7 +147,7 @@ func TestPostgresShapedDatasourceLookupReturnsSelectedRecord(t *testing.T) {
 	if _, err := ix.IndexFrom(context.Background(), src, BulkOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	for _, raw := range []string{"ld=943846", "work_item=37", "ld=943846&work_item=37"} {
+	for _, raw := range []string{"ld=943846", "owner=37", "ld=943846&owner=37"} {
 		q, err := ix.CompileDatasourceLookup(raw)
 		if err != nil {
 			t.Fatalf("compile %q: %v", raw, err)
@@ -157,7 +157,7 @@ func TestPostgresShapedDatasourceLookupReturnsSelectedRecord(t *testing.T) {
 			t.Fatalf("lookup %q returned %d hits", raw, len(hits))
 		}
 		doc := hits[0].Doc
-		for _, field := range []string{"ld", "cpt_code", "work_item", "effective_date", "end_effective_date", "charge_type", "charge_amt", "provider_category", "patient_status"} {
+		for _, field := range []string{"ld", "product_code", "owner", "effective_date", "end_effective_date", "price_type", "price_amt", "provider_category", "patient_status"} {
 			if _, ok := doc[field]; !ok {
 				t.Fatalf("lookup %q missing selected field %q in %#v", raw, field, doc)
 			}
@@ -168,15 +168,15 @@ func TestPostgresShapedDatasourceLookupReturnsSelectedRecord(t *testing.T) {
 	}
 }
 
-func chargeMasterFakeDataset() *fakeDataset {
+func catalogFakeDataset() *fakeDataset {
 	return &fakeDataset{
 		cols: []fakeColSpec{
 			{"id", "INT8"},
 			{"ld", "VARCHAR"},
-			{"cpt_code", "VARCHAR"},
+			{"product_code", "VARCHAR"},
 			{"effective_date", "DATE"},
-			{"charge_type", "VARCHAR"},
-			{"charge_amt", "NUMERIC"},
+			{"price_type", "VARCHAR"},
+			{"price_amt", "NUMERIC"},
 			{"is_active", "BOOL"},
 		},
 		rows: [][]driver.Value{
@@ -192,21 +192,21 @@ func chargeMasterFakeDataset() *fakeDataset {
 // ---------------------------------------------------------------------------
 
 func TestClassifyColumn_Integer(t *testing.T) {
-	c := classifyColumn("charge_master_id", "INT8", []string{"1", "2", "3"})
+	c := classifyColumn("catalog_id", "INT8", []string{"1", "2", "3"})
 	if c.Kind != ValueNumber || c.Options.Kind != FieldInt || !c.Options.Sortable {
 		t.Fatalf("unexpected classification: %+v", c)
 	}
 }
 
 func TestClassifyColumn_Float(t *testing.T) {
-	c := classifyColumn("charge_amt", "NUMERIC", []string{"125.50", "42.00"})
+	c := classifyColumn("price_amt", "NUMERIC", []string{"125.50", "42.00"})
 	if c.Kind != ValueNumber || c.Options.Kind != FieldFloat {
 		t.Fatalf("unexpected classification: %+v", c)
 	}
 }
 
 func TestClassifyColumn_KeywordCode(t *testing.T) {
-	c := classifyColumn("cpt_code", "VARCHAR", []string{"99213", "80053", "71046"})
+	c := classifyColumn("product_code", "VARCHAR", []string{"99213", "80053", "71046"})
 	if c.Kind != ValueKeyword {
 		t.Fatalf("expected keyword, got %+v", c)
 	}
@@ -223,7 +223,7 @@ func TestClassifyColumn_FreeText(t *testing.T) {
 }
 
 func TestClassifyColumn_TextByNameHint(t *testing.T) {
-	c := classifyColumn("client_proc_desc", "VARCHAR", []string{"x"})
+	c := classifyColumn("description", "VARCHAR", []string{"x"})
 	if c.Kind != ValueText {
 		t.Fatalf("expected name hint to force text, got %+v", c)
 	}
@@ -262,8 +262,8 @@ func TestClassifyColumn_Bool(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestInferSQLColumns_ExcludesIDAndSeq(t *testing.T) {
-	db := openFakeDB(t, chargeMasterFakeDataset())
-	cols, err := InferSQLColumns(context.Background(), db, "SELECT * FROM charge_master", nil, "id", "id", 10)
+	db := openFakeDB(t, catalogFakeDataset())
+	cols, err := InferSQLColumns(context.Background(), db, "SELECT * FROM catalog", nil, "id", "id", 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -278,9 +278,9 @@ func TestInferSQLColumns_ExcludesIDAndSeq(t *testing.T) {
 }
 
 func TestAutoPagedSQLQuery_EndToEnd(t *testing.T) {
-	db := openFakeDB(t, chargeMasterFakeDataset())
+	db := openFakeDB(t, catalogFakeDataset())
 	page := func(lastSeq uint64, limit int) (string, []any) {
-		return "SELECT * FROM charge_master WHERE id > ? ORDER BY id LIMIT ?", []any{lastSeq, limit}
+		return "SELECT * FROM catalog WHERE id > ? ORDER BY id LIMIT ?", []any{lastSeq, limit}
 	}
 
 	ix, src, err := AutoPagedSQLQuery(context.Background(), Config{InitialCapacity: 16}, db, page, "id", "id", 100)
@@ -298,7 +298,7 @@ func TestAutoPagedSQLQuery_EndToEnd(t *testing.T) {
 		}
 	}
 
-	stats, err := ix.IndexFrom(context.Background(), src, BulkOptions{Name: "charge_master", BatchSize: 10})
+	stats, err := ix.IndexFrom(context.Background(), src, BulkOptions{Name: "catalog", BatchSize: 10})
 	if err != nil {
 		t.Fatalf("IndexFrom: %v", err)
 	}
@@ -306,9 +306,9 @@ func TestAutoPagedSQLQuery_EndToEnd(t *testing.T) {
 		t.Fatalf("expected 3 indexed rows, got %+v", stats)
 	}
 
-	_, hits := ix.SearchInto(SearchRequest{Query: Term{Field: "cpt_code", Value: "99213"}, Limit: 10}, nil)
+	_, hits := ix.SearchInto(SearchRequest{Query: Term{Field: "product_code", Value: "99213"}, Limit: 10}, nil)
 	if len(hits) != 1 {
-		t.Fatalf("expected 1 hit for cpt_code=99213, got %d", len(hits))
+		t.Fatalf("expected 1 hit for product_code=99213, got %d", len(hits))
 	}
 
 	_, hits = ix.SearchInto(SearchRequest{Query: Simple("ld", "metabolic panel"), Limit: 10}, nil)
@@ -318,15 +318,15 @@ func TestAutoPagedSQLQuery_EndToEnd(t *testing.T) {
 }
 
 func TestAutoPagedSQLQuery_RespectsExplicitSchemaOverride(t *testing.T) {
-	db := openFakeDB(t, chargeMasterFakeDataset())
+	db := openFakeDB(t, catalogFakeDataset())
 	page := func(lastSeq uint64, limit int) (string, []any) {
-		return "SELECT * FROM charge_master WHERE id > ? ORDER BY id LIMIT ?", []any{lastSeq, limit}
+		return "SELECT * FROM catalog WHERE id > ? ORDER BY id LIMIT ?", []any{lastSeq, limit}
 	}
 	cfg := Config{
 		InitialCapacity: 16,
 		Schema: Schema{Fields: map[string]FieldOptions{
-			// Force cpt_code to plain keyword lookup without prefix expansion.
-			"cpt_code": {Kind: FieldKeyword, Lookup: true},
+			// Force product_code to plain keyword lookup without prefix expansion.
+			"product_code": {Kind: FieldKeyword, Lookup: true},
 		}},
 	}
 	ix, src, err := AutoPagedSQLQuery(context.Background(), cfg, db, page, "id", "id", 100)
@@ -337,24 +337,24 @@ func TestAutoPagedSQLQuery_RespectsExplicitSchemaOverride(t *testing.T) {
 
 	var found bool
 	for _, c := range src.Columns {
-		if c.Column == "cpt_code" {
+		if c.Column == "product_code" {
 			found = true
 		}
 	}
 	if !found {
-		t.Fatalf("expected cpt_code binding to still be present: %+v", src.Columns)
+		t.Fatalf("expected product_code binding to still be present: %+v", src.Columns)
 	}
 }
 
 func TestAutoSQLQuery_EndToEnd(t *testing.T) {
-	db := openFakeDB(t, chargeMasterFakeDataset())
-	ix, src, err := AutoSQLQuery(context.Background(), Config{InitialCapacity: 16}, db, "SELECT * FROM charge_master", nil, "id", "id")
+	db := openFakeDB(t, catalogFakeDataset())
+	ix, src, err := AutoSQLQuery(context.Background(), Config{InitialCapacity: 16}, db, "SELECT * FROM catalog", nil, "id", "id")
 	if err != nil {
 		t.Fatalf("AutoSQLQuery: %v", err)
 	}
 	defer ix.Close()
 
-	stats, err := ix.IndexFrom(context.Background(), src, BulkOptions{Name: "charge_master", BatchSize: 10})
+	stats, err := ix.IndexFrom(context.Background(), src, BulkOptions{Name: "catalog", BatchSize: 10})
 	if err != nil {
 		t.Fatalf("IndexFrom: %v", err)
 	}

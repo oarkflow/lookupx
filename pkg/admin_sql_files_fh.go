@@ -1,4 +1,4 @@
-package pkg
+package lookupx
 
 import (
 	"os"
@@ -140,7 +140,7 @@ func (s *MultiServer) saveAdminSQLFile(c fh.Ctx) error {
 		return err
 	}
 	var req adminSQLFileRequest
-	if err := c.BodyParser(&req); err != nil || len(req.Content) > 1<<20 {
+	if err := decodeJSONStrict(c, &req, false); err != nil || len(req.Content) > 1<<20 {
 		return fhError(c, 400, "invalid SQL file request or content exceeds 1 MiB")
 	}
 	if err := validateSelectSQL(req.Content); err != nil {
@@ -168,7 +168,7 @@ func (s *MultiServer) createAdminSQLFolder(c fh.Ctx) error {
 		return err
 	}
 	var req adminSQLFileRequest
-	if err := c.BodyParser(&req); err != nil || strings.TrimSpace(req.Path) == "" {
+	if err := decodeJSONStrict(c, &req, false); err != nil || strings.TrimSpace(req.Path) == "" {
 		return fhError(c, 400, "folder path is required")
 	}
 	path, err := s.adminSQLPath(filepath.ToSlash(filepath.Join(req.Path, "placeholder.sql")), true)

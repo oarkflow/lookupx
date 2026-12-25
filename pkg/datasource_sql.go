@@ -1,4 +1,4 @@
-package pkg
+package lookupx
 
 import (
 	"context"
@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/oarkflow/squealx"
 )
@@ -60,6 +62,20 @@ func newSQLTableDatasource(config map[string]any, params map[string]any) (Dataso
 	where := ConfigStringOr(config, "where", "")
 	selectCols, _ := ConfigStringList(config, "columns")
 
+	if err := validateSQLIdentifiers(driver, table, idColumn, seqColumn, orderColumn); err != nil {
+		return nil, fmt.Errorf("sql_table %s: %w", id, err)
+	}
+	for _, col := range selectCols {
+		if _, err := quoteSQLIdentifier(driver, col); err != nil {
+			return nil, fmt.Errorf("sql_table %s: %w", id, err)
+		}
+	}
+	if err := validateWhereClause(where); err != nil {
+		return nil, fmt.Errorf("sql_table %s: %w", id, err)
+	}
+	if pageSize < 0 || pageSize > 100000 {
+		return nil, fmt.Errorf("sql_table %s: page_size out of range", id)
+	}
 	cols, err := parseColumnBindings(config)
 	if err != nil {
 		return nil, fmt.Errorf("sql_table %s: %w", id, err)
@@ -131,7 +147,7 @@ func (d *SQLTableDatasource) ResumeIdentity() string {
 }
 
 func (d *SQLTableDatasource) open(ctx context.Context, startAfter uint64) (Cursor, error) {
-	db, err := squealx.Connect(squealxDriver(d.driver), d.dsn, "")
+	db, err := connectSQLDatasource(ctx, d.driver, d.dsn)
 	if err != nil {
 		return nil, fmt.Errorf("sql_table %s: open: %w", d.id, err)
 	}
@@ -183,7 +199,14 @@ func newSQLViewDatasource(config map[string]any, params map[string]any) (Datasou
 	where := ConfigStringOr(config, "where", "")
 	args := buildQueryArgs(config)
 
-	query := fmt.Sprintf("SELECT * FROM %s", view)
+	quotedView, err := quoteSQLIdentifier(driver, view)
+	if err != nil {
+		return nil, fmt.Errorf("sql_view %s: %w", id, err)
+	}
+	if err := validateWhereClause(where); err != nil {
+		return nil, fmt.Errorf("sql_view %s: %w", id, err)
+	}
+	query := "SELECT * FROM " + quotedView
 	if where != "" {
 		query += " WHERE " + where
 	}
@@ -222,7 +245,7 @@ func (d *SQLViewDatasource) Validate() error {
 }
 
 func (d *SQLViewDatasource) Open(ctx context.Context) (Cursor, error) {
-	db, err := squealx.Connect(squealxDriver(d.driver), d.dsn, "")
+	db, err := connectSQLDatasource(ctx, d.driver, d.dsn)
 	if err != nil {
 		return nil, fmt.Errorf("sql_view %s: open: %w", d.id, err)
 	}
@@ -515,7 +538,7 @@ func (d *SQLQueryDatasource) ResumeIdentity() string {
 }
 
 func (d *SQLQueryDatasource) open(ctx context.Context, startAfter uint64) (Cursor, error) {
-	db, err := squealx.Connect(squealxDriver(d.driver), d.dsn, "")
+	db, err := connectSQLDatasource(ctx, d.driver, d.dsn)
 	if err != nil {
 		return nil, fmt.Errorf("sql_query %s: open: %w", d.id, err)
 	}
@@ -618,13 +641,26 @@ func (d *SQLFileDatasource) Validate() error {
 }
 
 func (d *SQLFileDatasource) Open(ctx context.Context) (Cursor, error) {
+	info, err := os.Stat(d.filePath)
+	if err != nil {
+		return nil, fmt.Errorf("sql_file %s: stat: %w", d.id, err)
+	}
+	if !info.Mode().IsRegular() || info.Size() > 1<<20 {
+		return nil, fmt.Errorf("sql_file %s: file must be regular and <= 1 MiB", d.id)
+	}
 	b, err := os.ReadFile(d.filePath)
 	if err != nil {
 		return nil, fmt.Errorf("sql_file %s: read: %w", d.id, err)
 	}
-	query := interpolateParams(string(b), d.params)
+	query, boundArgs, err := bindSQLFileParams(string(b), d.params, d.driver)
+	if err != nil {
+		return nil, fmt.Errorf("sql_file %s: %w", d.id, err)
+	}
+	if err := validateSelectSQL(query); err != nil {
+		return nil, fmt.Errorf("sql_file %s: %w", d.id, err)
+	}
 
-	db, err := squealx.Connect(squealxDriver(d.driver), d.dsn, "")
+	db, err := connectSQLDatasource(ctx, d.driver, d.dsn)
 	if err != nil {
 		return nil, fmt.Errorf("sql_file %s: open: %w", d.id, err)
 	}
@@ -632,7 +668,7 @@ func (d *SQLFileDatasource) Open(ctx context.Context) (Cursor, error) {
 
 	src := SQLSource{
 		Query:     query,
-		Args:      d.rawArgs,
+		Args:      append(boundArgs, d.rawArgs...),
 		IDColumn:  d.idColumn,
 		SeqColumn: d.seqCol,
 		Columns:   d.columns,
@@ -690,10 +726,13 @@ func parseColumnBindings(config map[string]any) ([]SQLColumn, error) {
 		normalized, _ := ConfigBool(m, "normalized")
 		layout := ConfigStringOr(m, "layout", "")
 		fieldName := ConfigStringOr(m, "target_field", ConfigStringOr(m, "field", col))
+		if err := validateValueKind(kind); err != nil {
+			return nil, fmt.Errorf("columns[%d]: %w", i, err)
+		}
 		out = append(out, SQLColumn{
 			Column:     col,
 			FieldName:  fieldName,
-			Field:      FieldID(0), // resolved later by the index
+			Field:      InvalidFieldID,
 			Kind:       parseValueKind(kind),
 			Normalized: normalized,
 			Layout:     layout,
@@ -769,4 +808,78 @@ func validSQLIdentifier(value string) bool {
 		}
 	}
 	return true
+}
+
+// bindSQLFileParams converts ${name} placeholders to bound parameters
+// (? or $n by driver) instead of raw string interpolation.
+func bindSQLFileParams(query string, params map[string]any, driver string) (string, []any, error) {
+	var out strings.Builder
+	args := []any{}
+	rest := query
+	for {
+		start := strings.Index(rest, "${")
+		if start < 0 {
+			out.WriteString(rest)
+			break
+		}
+		end := strings.Index(rest[start:], "}")
+		if end < 0 {
+			return "", nil, errors.New("unterminated ${param} placeholder")
+		}
+		name := rest[start+2 : start+end]
+		if !validSQLIdentifier(name) {
+			return "", nil, fmt.Errorf("invalid param name %q", name)
+		}
+		value, ok := params[name]
+		if !ok {
+			return "", nil, fmt.Errorf("missing param %q", name)
+		}
+		out.WriteString(rest[:start])
+		args = append(args, value)
+		if strings.EqualFold(driver, "postgres") || strings.EqualFold(driver, "postgresql") || strings.EqualFold(driver, "pgx") {
+			out.WriteString("$" + strconv.Itoa(len(args)))
+		} else {
+			out.WriteString("?")
+		}
+		rest = rest[start+end+1:]
+	}
+	return out.String(), args, nil
+}
+
+func validateSQLIdentifiers(driver string, idents ...string) error {
+	for _, ident := range idents {
+		if ident == "" {
+			continue
+		}
+		if _, err := quoteSQLIdentifier(driver, ident); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// connectSQLDatasource enforces the egress guard and best-effort read-only
+// session settings before returning a connection.
+func connectSQLDatasource(ctx context.Context, driver, dsn string) (*squealx.DB, error) {
+	if err := checkDatasourceEgress(driver, dsn, AllowPrivateDatasourceTargets()); err != nil {
+		return nil, err
+	}
+	db, err := squealx.Connect(squealxDriver(driver), dsn, "")
+	if err != nil {
+		return nil, err
+	}
+	configureBulkSQLPool(db.DB())
+	// Best-effort read-only enforcement; SELECT-only validation is the
+	// primary guard where the driver/session does not support this.
+	roCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	switch strings.ToLower(driver) {
+	case "postgres", "postgresql", "pgx":
+		_, _ = db.DB().ExecContext(roCtx, "SET default_transaction_read_only = on")
+	case "mysql", "mariadb":
+		_, _ = db.DB().ExecContext(roCtx, "SET SESSION TRANSACTION READ ONLY")
+	case "sqlite", "sqlite3":
+		_, _ = db.DB().ExecContext(roCtx, "PRAGMA query_only = ON")
+	}
+	return db, nil
 }

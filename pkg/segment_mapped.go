@@ -1,4 +1,4 @@
-package pkg
+package lookupx
 
 // The mapped snapshot keeps scalar columns and posting arrays in the file.
 // Only dictionary tables and string/slice headers are allocated when opening a
@@ -350,7 +350,7 @@ func decodeMappedColumns(data []byte, dump *persistentDump, mapped bool, columns
 		return errors.New("mapped snapshots require a little-endian machine")
 	}
 	if len(data) < 40 || !isMappedMagic(string(data[:8])) || !bytes.Equal(data[8:40], mappedSchema[:]) {
-		return errors.New("unsupported mapped snapshot schema; rebuild this index")
+		return fmt.Errorf("%w: unsupported mapped snapshot schema; rebuild this index (migrate via MigrateGeneration)", ErrCorrupt)
 	}
 	d := mappedDecoder{data: data, offset: 40, mapped: mapped, compactStrings: columns}
 	if len(ids) > 0 {
@@ -358,10 +358,10 @@ func decodeMappedColumns(data []byte, dump *persistentDump, mapped bool, columns
 	}
 	d.value(reflect.ValueOf(dump).Elem())
 	if d.err != nil {
-		return fmt.Errorf("decode mapped snapshot: %w", d.err)
+		return fmt.Errorf("%w: decode mapped snapshot: %v", ErrCorrupt, d.err)
 	}
 	if d.offset != len(data) {
-		return errors.New("mapped snapshot has trailing data")
+		return fmt.Errorf("%w: mapped snapshot has trailing data", ErrCorrupt)
 	}
 	return nil
 }

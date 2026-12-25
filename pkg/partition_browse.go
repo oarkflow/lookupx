@@ -1,4 +1,4 @@
-package pkg
+package lookupx
 
 import (
 	"context"
@@ -68,14 +68,13 @@ func browsePartitionedPersistent(ctx context.Context, store PersistentStore, man
 				continue
 			}
 		}
-		select {
-		case partitionSearchSlots <- struct{}{}:
-		case <-ctx.Done():
-			return Result{}, ctx.Err()
+		releaseSlot, err := acquirePartitionSlot(ctx)
+		if err != nil {
+			return Result{}, err
 		}
 		ix, release, err := servingPartitions.acquireTracked(ctx, store, man, cfg, signature, trace)
 		if err != nil {
-			<-partitionSearchSlots
+			releaseSlot()
 			return Result{}, err
 		}
 		visible := int(man.Docs)
@@ -84,7 +83,7 @@ func browsePartitionedPersistent(ctx context.Context, store PersistentStore, man
 			if !req.SkipTotal {
 				if visible > math.MaxInt-total {
 					release()
-					<-partitionSearchSlots
+					releaseSlot()
 					return Result{}, errors.New("partitioned browse total exceeds platform integer range")
 				}
 				total += visible
@@ -104,7 +103,7 @@ func browsePartitionedPersistent(ctx context.Context, store PersistentStore, man
 			offset -= visible
 		}
 		release()
-		<-partitionSearchSlots
+		releaseSlot()
 	}
 	return Result{Hits: dst, Total: total, Took: time.Since(started).Nanoseconds()}, nil
 }

@@ -1,6 +1,7 @@
-package pkg
+package lookupx
 
 import (
+	"math/bits"
 	"sort"
 	"sync"
 	"time"
@@ -57,6 +58,9 @@ func (ix *Index) Collect(q Query, dst []string) []string {
 	return dst
 }
 func (ix *Index) SearchInto(req SearchRequest, dst []Hit) (Result, []Hit) {
+	if ix.closedAtomic.Load() {
+		return Result{}, dst[:0]
+	}
 	if req.Offset < 0 {
 		req.Offset = 0
 	}
@@ -67,14 +71,56 @@ func (ix *Index) SearchInto(req SearchRequest, dst []Hit) (Result, []Hit) {
 	if req.Profile {
 		started = time.Now()
 	}
+	// Snapshot isolation: Upsert/Delete/Batch hold searchMu for writing, so
+	// a search never observes a torn mix of generations from those paths.
+	ix.searchMu.RLock()
 	res, h := ix.dispatchQuery(req, dst)
+	ix.searchMu.RUnlock()
 	if req.SkipTotal {
 		res.Total = -1
 	}
 	if req.Profile {
-		res.Profile = ix.explain(req.Query, time.Since(started), len(h))
+		res.Profile = ix.profileEvents(req.Query, time.Since(started), res.Total, len(h))
 	}
 	return res, h
+}
+
+// profileEvents reports clause estimates without re-executing the query.
+func (ix *Index) profileEvents(q Query, took time.Duration, total, hits int) []ProfileEvent {
+	events := []ProfileEvent{{Clause: "search", TookNS: took.Nanoseconds(), Hits: hits, Estimated: total}}
+	var clauses []Query
+	switch v := q.(type) {
+	case Bool:
+		clauses = append(clauses, v.Must...)
+		clauses = append(clauses, v.Should...)
+		clauses = append(clauses, v.Filter...)
+		clauses = append(clauses, v.MustNot...)
+	case And:
+		clauses = append(clauses, v...)
+	case Or:
+		clauses = append(clauses, v...)
+	default:
+		clauses = []Query{q}
+	}
+	for _, cl := range clauses {
+		ev := ProfileEvent{Clause: queryName(cl), Estimated: ix.estimateCardinality(cl)}
+		switch v := cl.(type) {
+		case Term:
+			ev.Field = v.Field
+		case Prefix:
+			ev.Clause = "prefix"
+			ev.Field = v.Field
+		case Range:
+			ev.Field = v.Field
+		case GlobalTerm:
+			ev.Clause = "global_term"
+		case Match:
+			ev.Clause = "match"
+			ev.Field = v.Field
+		}
+		events = append(events, ev)
+	}
+	return events
 }
 
 func (ix *Index) Profile(q Query) []ProfileEvent {
@@ -116,8 +162,25 @@ func (ix *Index) dispatchQuery(req SearchRequest, dst []Hit) (Result, []Hit) {
 	if req.Query == nil {
 		req.Query = MatchAll{}
 	}
-	_, ranked := globalTermFromQuery(req.Query)
-	if len(req.Sort) > 0 || len(req.Facets) > 0 || ranked && req.AfterDocID == 0 {
+	// Extended features (span/intervals/terms-set/rank-feature/sparse/
+	// nested/join queries, post_filter, extended aggregations, PIT,
+	// sort-key search_after) run through the limit search path.
+	if req.PointInTime != "" || req.PostFilter != nil || len(req.Aggregations2) > 0 ||
+		len(req.Sort) > 0 || containsLimitQuery(req.Query) || hasNewAggTypes(req.Aggregations) ||
+		isSortCursor(req.SearchAfter) {
+		return ix.searchLimit(req, dst, start), dst
+	}
+	ranked := ix.queryMayScore(req.Query)
+	// Pure VectorQuery keeps the ANN fast path; vector inside a compound
+	// query is scored exactly by the advanced path.
+	if _, isVector := req.Query.(VectorQuery); isVector && len(req.Sort) == 0 && len(req.Facets) == 0 &&
+		req.CollapseField == "" && len(req.Aggregations) == 0 {
+		ranked = false
+	}
+	if len(req.Sort) > 0 || len(req.Facets) > 0 || len(req.Aggregations) > 0 ||
+		req.Explain || req.Highlight != nil || req.CollapseField != "" ||
+		req.SearchAfter != "" || req.RescoreQuery != nil ||
+		ranked && req.AfterDocID == 0 {
 		res := ix.searchAdvanced(req, dst, start)
 		return res, res.Hits
 	}
@@ -138,7 +201,7 @@ func (ix *Index) dispatchQuery(req SearchRequest, dst []Hit) (Result, []Hit) {
 		return ix.evalContainsDirect(q, req, dst, start)
 	case Bool:
 		if _, ok := globalTermFromQuery(q); !ok {
-			if len(q.Should) > 0 && len(q.Must)+len(q.Filter)+len(q.MustNot) == 0 && q.MinShouldMatch <= 1 && allTermClauses(q.Should) {
+			if len(q.Should) > 0 && len(q.Must)+len(q.Filter)+len(q.MustNot) == 0 && q.minShouldMatch() <= 1 && allTermClauses(q.Should) {
 				return ix.evalOrDirect(q.Should, req, dst, start)
 			}
 			return ix.evalBoolDirect(q, req, dst, start)
@@ -296,9 +359,10 @@ func (ix *Index) directPosting(field, value string, prefix bool, req SearchReque
 	var one DocID
 	var bm *Bitmap
 	if prefix {
-		v := normalize(value, sf.opt.Lowercase)
+		v := foldString(normalize(value, sf.opt.Lowercase), sf.opt.Lowercase)
 		one, bm = fi.prefixOne[v], fi.prefix[v]
-		if one == 0 && bm == nil && sf.opt.Kind == FieldText && v != "" {
+		if one == 0 && bm == nil && v != "" {
+			// No derived prefix postings: dictionary fallback.
 			ix.mu.RUnlock()
 			return ix.collectFromBitmap(ix.prefixBitmap(field, value), req, dst, start)
 		}
@@ -396,6 +460,42 @@ func (ix *Index) CountTerm(field, value string) int {
 }
 
 func (ix *Index) evalRangeDirect(q Range, req SearchRequest, dst []Hit, start int64) (Result, []Hit) {
+	if req.SkipTotal {
+		// DocID-ordered scan with early termination once the page is full.
+		min, hasMin, minInc := boundFloat(q.GTE, q.GT, true)
+		max, hasMax, maxInc := boundFloat(q.LTE, q.LT, false)
+		ix.mu.RLock()
+		defer ix.mu.RUnlock()
+		values := ix.numericDense[q.Field]
+		exists := ix.numericExists[q.Field]
+		dst = dst[:0]
+		skipped := 0
+		if exists != nil {
+			exists.EachAfter(req.AfterDocID, func(id DocID) bool {
+				if ix.isDeletedOrExpiredLocked(id) || int(id) >= len(values) {
+					return true
+				}
+				v := values[id]
+				if hasMin && (v < min || !minInc && v == min) {
+					return true
+				}
+				if hasMax && (v > max || !maxInc && v == max) {
+					return true
+				}
+				if skipped < req.Offset {
+					skipped++
+					return true
+				}
+				h := Hit{ID: ix.externalID(id), DocID: id, Score: 1}
+				if req.WithDocs {
+					h.Doc = ix.projectLocked(id, req.Projection)
+				}
+				dst = append(dst, h)
+				return len(dst) < req.Limit
+			})
+		}
+		return Result{Total: -1, Hits: dst, Took: ix.elapsed(start)}, dst
+	}
 	w := AcquireGroupspace()
 	defer ReleaseGroupspace(w)
 	var res Result
@@ -454,10 +554,45 @@ type rangePredicate struct {
 	exists                         *Bitmap
 	min, max                       float64
 	hasMin, hasMax, minInc, maxInc bool
+	wordIdx                        int
+	word                           uint64
+	wordInit                       bool
 }
 type termPredicate struct {
 	fi  *fieldIndex
 	val string
+}
+
+type resolvedTermPosting struct {
+	bm  *Bitmap
+	one DocID
+}
+
+func (r resolvedTermPosting) has(id DocID) bool {
+	if r.one != 0 {
+		return r.one == id
+	}
+	return r.bm != nil && r.bm.Has(id)
+}
+func (r resolvedTermPosting) count() int {
+	if r.one != 0 {
+		return 1
+	}
+	if r.bm != nil {
+		return r.bm.Count()
+	}
+	return 0
+}
+
+func (ix *Index) resolveTermPostingLocked(sf *schemaField, value string) resolvedTermPosting {
+	val := normalizeStringByKind(sf.special, value, sf.opt.Lowercase)
+	if did, ok := sf.fi.unique[val]; ok {
+		return resolvedTermPosting{one: did}
+	}
+	if did := sf.fi.termOne[val]; did != 0 {
+		return resolvedTermPosting{one: did}
+	}
+	return resolvedTermPosting{bm: sf.fi.terms[val]}
 }
 
 func (ix *Index) evalBoolDirect(q Bool, req SearchRequest, dst []Hit, start int64) (Result, []Hit) {
@@ -467,7 +602,9 @@ func (ix *Index) evalBoolDirect(q Bool, req SearchRequest, dst []Hit, start int6
 		}
 	}
 	required := len(q.Must) + len(q.Filter)
-	if len(q.Should) != 0 || required == 0 || required > maxDirectBoolClauses || len(q.MustNot) > maxDirectBoolClauses {
+	// Should clauses with min_should_match=0 are scoring-only; matching is
+	// decided by Must/Filter/MustNot. Ranked Bool queries never reach here.
+	if q.minShouldMatch() > 0 || required == 0 || required > maxDirectBoolClauses || len(q.MustNot) > maxDirectBoolClauses {
 		bm := q.eval(ix)
 		return ix.collectFromBitmap(bm, req, dst, start)
 	}
@@ -478,6 +615,10 @@ func (ix *Index) evalBoolDirect(q Bool, req SearchRequest, dst []Hit, start int6
 		for _, c := range clauses {
 			switch v := c.(type) {
 			case Term:
+				if ix.isTextField(v.Field) {
+					bm := q.eval(ix)
+					return ix.collectFromBitmap(bm, req, dst, start)
+				}
 				terms = append(terms, v)
 			case Range:
 				ranges = append(ranges, v)
@@ -508,19 +649,19 @@ func (ix *Index) evalBoolDirect(q Bool, req SearchRequest, dst []Hit, start int6
 	}
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
-	msf, ok := ix.fieldByNameLocked(terms[0].Field)
-	if !ok {
-		return Result{Hits: dst, Took: ix.elapsed(start)}, dst
-	}
-	mval := normalizeStringByKind(msf.special, terms[0].Value, msf.opt.Lowercase)
-	var otherBuf [maxDirectBoolClauses]termPredicate
-	others := otherBuf[:0]
-	for _, t := range terms[1:] {
+	// Resolve every posting once; drive from the smallest.
+	var postBuf [maxDirectBoolClauses]resolvedTermPosting
+	posts := postBuf[:0]
+	driver := 0
+	for i, t := range terms {
 		sf, ok := ix.fieldByNameLocked(t.Field)
 		if !ok {
 			return Result{Hits: dst, Took: ix.elapsed(start)}, dst
 		}
-		others = append(others, termPredicate{sf.fi, normalizeStringByKind(sf.special, t.Value, sf.opt.Lowercase)})
+		posts = append(posts, ix.resolveTermPostingLocked(sf, t.Value))
+		if posts[i].count() < posts[driver].count() {
+			driver = i
+		}
 	}
 	var rangeChecksBuf [maxDirectBoolClauses]rangePredicate
 	rchecks := rangeChecksBuf[:0]
@@ -532,24 +673,74 @@ func (ix *Index) evalBoolDirect(q Bool, req SearchRequest, dst []Hit, start int6
 			min: min, max: max, hasMin: hasMin, hasMax: hasMax, minInc: minInc, maxInc: maxInc,
 		})
 	}
-	var notChecksBuf [maxDirectBoolClauses]termPredicate
-	nchecks := notChecksBuf[:0]
+	var notBuf2 [maxDirectBoolClauses]resolvedTermPosting
+	nchecks := notBuf2[:0]
 	for _, nt := range nots {
-		var fi *fieldIndex
-		var val string
 		if sf, ok := ix.fieldByNameLocked(nt.Field); ok {
-			fi = sf.fi
-			val = normalizeStringByKind(sf.special, nt.Value, sf.opt.Lowercase)
+			nchecks = append(nchecks, ix.resolveTermPostingLocked(sf, nt.Value))
+		} else {
+			nchecks = append(nchecks, resolvedTermPosting{})
 		}
-		nchecks = append(nchecks, termPredicate{fi, val})
 	}
-	visit := func(id DocID) bool {
-		if ix.isDeletedOrExpiredLocked(id) {
+	// Sparse posting cursors: driver IDs ascend, so membership in other
+	// sparse postings is a pointer advance instead of binary search.
+	var postCursor [maxDirectBoolClauses]int
+	var notCursor [maxDirectBoolClauses]int
+	hasCursor := func(posts []resolvedTermPosting, cursors *[maxDirectBoolClauses]int, i int, id DocID) bool {
+		r := posts[i]
+		if r.one != 0 {
+			return r.one == id
+		}
+		if r.bm == nil {
+			return false
+		}
+		if r.bm.isDense() {
+			return r.bm.Has(id)
+		}
+		sp := r.bm.sparse
+		c := cursors[i]
+		for c < len(sp) && sp[c] < id {
+			c++
+		}
+		cursors[i] = c
+		return c < len(sp) && sp[c] == id
+	}
+	var accept func(id DocID, checkTerms bool) bool
+	visit := func(id DocID) bool { return accept(id, true) }
+	accept = func(id DocID, checkTerms bool) bool {
+		if (ix.hasDeletes || ix.hasTTL) && ix.isDeletedOrExpiredLocked(id) {
 			return true
+		}
+		if checkTerms {
+			for i := range posts {
+				if i != driver && !hasCursor(posts, &postCursor, i, id) {
+					return true
+				}
+			}
+			for i := range nchecks {
+				if hasCursor(nchecks, &notCursor, i, id) {
+					return true
+				}
+			}
 		}
 		for i := range rchecks {
 			rc := &rchecks[i]
-			if int(id) >= len(rc.values) || rc.exists == nil || !rc.exists.Has(id) {
+			if int(id) >= len(rc.values) || rc.exists == nil {
+				return true
+			}
+			if rc.exists.isDense() {
+				wi := int(id) >> 6
+				if !rc.wordInit || rc.wordIdx != wi {
+					rc.wordIdx, rc.wordInit = wi, true
+					rc.word = 0
+					if wi < len(rc.exists.words) {
+						rc.word = rc.exists.words[wi]
+					}
+				}
+				if rc.word&(1<<(uint(id)&63)) == 0 {
+					return true
+				}
+			} else if !rc.exists.Has(id) {
 				return true
 			}
 			v := rc.values[id]
@@ -572,16 +763,6 @@ func (ix *Index) evalBoolDirect(q Bool, req SearchRequest, dst []Hit, start int6
 				}
 			}
 		}
-		for i := range others {
-			if !ix.termHasLocked(others[i].fi, others[i].val, id) {
-				return true
-			}
-		}
-		for i := range nchecks {
-			if nchecks[i].fi != nil && ix.termHasLocked(nchecks[i].fi, nchecks[i].val, id) {
-				return true
-			}
-		}
 		if !req.SkipTotal {
 			total++
 		}
@@ -601,12 +782,97 @@ func (ix *Index) evalBoolDirect(q Bool, req SearchRequest, dst []Hit, start int6
 		}
 		return !req.SkipTotal || len(dst) < req.Limit
 	}
-	if did, ok := msf.fi.unique[mval]; ok {
-		visit(did)
-	} else if did := msf.fi.termOne[mval]; did != 0 {
-		visit(did)
-	} else if bm := msf.fi.terms[mval]; bm != nil {
-		bm.Each(visit)
+	drv := posts[driver]
+	// Specialized inline loop for the common term + range + must-not shape
+	// over sparse postings: no closure calls per candidate.
+	if len(posts) == 1 && len(rchecks) == 1 && len(nchecks) == 1 &&
+		drv.bm != nil && !drv.bm.isDense() && nchecks[0].bm != nil && !nchecks[0].bm.isDense() &&
+		!ix.hasDeletes && !ix.hasTTL {
+		rc := &rchecks[0]
+		notSparse := nchecks[0].bm.sparse
+		nc := 0
+		for _, id := range drv.bm.sparse {
+			for nc < len(notSparse) && notSparse[nc] < id {
+				nc++
+			}
+			if nc < len(notSparse) && notSparse[nc] == id {
+				continue
+			}
+			if int(id) >= len(rc.values) {
+				continue
+			}
+			if rc.exists != nil && rc.exists.isDense() {
+				wi := int(id) >> 6
+				if wi >= len(rc.exists.words) || rc.exists.words[wi]&(1<<(uint(id)&63)) == 0 {
+					continue
+				}
+			} else if rc.exists == nil || !rc.exists.Has(id) {
+				continue
+			}
+			v := rc.values[id]
+			if rc.hasMin && (v < rc.min || !rc.minInc && v == rc.min) {
+				continue
+			}
+			if rc.hasMax && (v > rc.max || !rc.maxInc && v == rc.max) {
+				continue
+			}
+			if !req.SkipTotal {
+				total++
+			}
+			if id <= req.AfterDocID {
+				continue
+			}
+			if skipped < req.Offset {
+				skipped++
+				continue
+			}
+			if len(dst) < req.Limit {
+				h := Hit{ID: ix.externalID(id), DocID: id, Score: 1}
+				if req.WithDocs {
+					h.Doc = ix.projectLocked(id, req.Projection)
+				}
+				dst = append(dst, h)
+			} else if req.SkipTotal {
+				break
+			}
+		}
+		return Result{Total: total, Hits: dst, Took: ix.elapsed(start)}, dst
+	}
+	if drv.bm != nil && drv.bm.isDense() && wordParallelOK(posts, nchecks, driver) {
+		// Word-parallel intersection: AND other postings and ANDNOT
+		// must-not postings per 64-doc word, then range-check survivors.
+		for wi, word := range drv.bm.words {
+			w := word
+			for i := range posts {
+				if i == driver || posts[i].bm == nil {
+					continue
+				}
+				if wi < len(posts[i].bm.words) {
+					w &= posts[i].bm.words[wi]
+				} else {
+					w = 0
+				}
+			}
+			for i := range nchecks {
+				if nchecks[i].bm != nil && wi < len(nchecks[i].bm.words) {
+					w &^= nchecks[i].bm.words[wi]
+				}
+			}
+			for w != 0 {
+				tz := bits.TrailingZeros64(w)
+				id := DocID(wi*64 + tz)
+				w &^= 1 << uint(tz)
+				if !accept(id, false) {
+					return Result{Total: total, Hits: dst, Took: ix.elapsed(start)}, dst
+				}
+			}
+		}
+		return Result{Total: total, Hits: dst, Took: ix.elapsed(start)}, dst
+	}
+	if drv.one != 0 {
+		visit(drv.one)
+	} else if drv.bm != nil {
+		drv.bm.Each(visit)
 	}
 	return Result{Total: total, Hits: dst, Took: ix.elapsed(start)}, dst
 }
@@ -729,18 +995,80 @@ func (ix *Index) evalVectorDirect(q VectorQuery, req SearchRequest, dst []Hit, s
 	return Result{Total: total, Hits: dst, Took: ix.elapsed(start)}, dst
 }
 
-// unionSearch deduplicates overlapping postings before counting and paging.
-// The pooled bitset owns its storage and never points into an index.
+// postingIter iterates a resolved posting in DocID order.
+type postingIter struct {
+	one    DocID
+	sparse []DocID
+	words  []uint64
+	idx    int
+	wi     int
+	bits   uint64
+	cur    DocID
+	ok     bool
+}
+
+func newPostingIter(r resolvedTermPosting) postingIter {
+	it := postingIter{one: r.one}
+	if r.bm != nil {
+		if r.bm.isDense() {
+			it.words = r.bm.words
+		} else {
+			it.sparse = r.bm.sparse
+		}
+	}
+	it.advance()
+	return it
+}
+
+func (it *postingIter) advance() {
+	it.ok = false
+	if it.one != 0 {
+		it.cur, it.ok, it.one = it.one, true, 0
+		return
+	}
+	if it.sparse != nil {
+		if it.idx < len(it.sparse) {
+			it.cur, it.ok = it.sparse[it.idx], true
+			it.idx++
+		}
+		return
+	}
+	for it.wi < len(it.words) {
+		if it.bits == 0 {
+			it.bits = it.words[it.wi]
+			if it.bits == 0 {
+				it.wi++
+				continue
+			}
+		}
+		tz := bits.TrailingZeros64(it.bits)
+		it.cur = DocID(it.wi*64 + tz)
+		it.bits &^= 1 << uint(tz)
+		if it.bits == 0 {
+			it.wi++
+		}
+		it.ok = true
+		return
+	}
+}
+
+// unionSearch merges term postings in DocID order without materializing a
+// dense union bitmap; total is computed by inclusion over posting counts
+// and pairwise intersections for the common small-arity case.
 func (ix *Index) unionSearch(req SearchRequest, dst []Hit, start int64) (Result, []Hit) {
-	w := AcquireGroupspace()
-	defer ReleaseGroupspace(w)
-	bm := w.Bitmap
 	if q, ok := req.Query.(CIDR); ok {
+		w := AcquireGroupspace()
+		defer ReleaseGroupspace(w)
+		bm := w.Bitmap
 		base, n, valid := parseCIDR4(q.Value)
 		if !valid {
-			return Result{Hits: dst[:0]}, dst[:0]
+			// IPv6 CIDR: scan dictionary terms that parse as IPs.
+			return ix.collectFromBitmap(ix.cidrBitmap(q.Field, q.Value), req, dst, start)
 		}
 		mask := ^uint32(0) << uint(32-n)
+		if n == 0 {
+			mask = 0
+		}
 		lo := base & mask
 		hi := lo | ^mask
 		var result Result
@@ -758,46 +1086,133 @@ func (ix *Index) unionSearch(req SearchRequest, dst []Hit, start int64) (Result,
 		return result, dst
 	}
 	ix.mu.RLock()
-	defer ix.mu.RUnlock()
-	add := func(fi *fieldIndex, v string) {
-		if did := fi.unique[v]; did != 0 {
-			bm.Add(did)
-			return
-		}
-		if did := fi.termOne[v]; did != 0 {
-			bm.Add(did)
-			return
-		}
-		if posting := fi.terms[v]; posting != nil {
-			if posting.isDense() {
-				bm.promote(DocID(len(posting.words)*64 - 1))
-				for i, bits := range posting.words {
-					bm.words[i] |= bits
-				}
-			} else {
-				if len(posting.sparse) > 32 {
-					bm.promote(ix.nextDocID)
-				}
-				for _, id := range posting.sparse {
-					bm.AddUnsafe(id)
-				}
-			}
-		}
-	}
+	var postBuf [16]resolvedTermPosting
+	posts := postBuf[:0]
 	switch q := req.Query.(type) {
 	case Terms:
 		if sf, ok := ix.fieldByNameLocked(q.Field); ok {
 			for _, v := range q.Values {
-				add(sf.fi, normalizeStringByKind(sf.special, v, sf.opt.Lowercase))
+				posts = append(posts, ix.resolveTermPostingLocked(sf, v))
 			}
 		}
 	case Fuzzy:
 		if sf, ok := ix.fieldByNameLocked(q.Field); ok {
-			value := normalize(q.Value, sf.opt.Lowercase)
+			value := foldString(normalize(q.Value, sf.opt.Lowercase), sf.opt.Lowercase)
 			if value != "" {
-				sf.fi.eachFuzzy(value, q.Distance, q.LimitTerms, func(v string) { add(sf.fi, v) })
+				if len(sf.fi.fuzzyTerms) > 0 {
+					sf.fi.eachFuzzy(value, q.Distance, q.LimitTerms, func(term string) {
+						posts = append(posts, resolvedTermPosting{bm: sf.fi.terms[term], one: sf.fi.termOne[term]})
+						if did := sf.fi.unique[term]; did != 0 {
+							posts[len(posts)-1] = resolvedTermPosting{one: did}
+						}
+					})
+				} else {
+					ix.mu.RUnlock()
+					return ix.collectFromBitmap(q.eval(ix), req, dst, start)
+				}
 			}
 		}
 	}
-	return ix.collectLocked(bm, 0, req, dst, start)
+	// Total: exact live union count. For <=8 postings use inclusion via
+	// merged iteration counting only when needed; counting during the merge
+	// below is exact and avoids a second pass when the page is not full.
+	// Large unions are cheaper as word-parallel dense OR than merged
+	// iteration; small unions stay sparse/merged with no promotion.
+	totalPostings := 0
+	for _, p := range posts {
+		totalPostings += p.count()
+	}
+	if totalPostings > 2048 {
+		w := AcquireGroupspace()
+		bm := w.Bitmap
+		for _, p := range posts {
+			if p.one != 0 {
+				bm.AddUnsafe(p.one)
+			} else if p.bm != nil {
+				bm.OrInPlace(p.bm)
+			}
+		}
+		result, out := ix.collectLocked(bm, 0, req, dst, start)
+		ix.mu.RUnlock()
+		ReleaseGroupspace(w)
+		return result, out
+	}
+	dst = dst[:0]
+	var iterBuf [16]postingIter
+	iters := iterBuf[:0]
+	if len(posts) > len(iterBuf) {
+		iters = make([]postingIter, 0, len(posts))
+	}
+	for _, p := range posts {
+		iters = append(iters, newPostingIter(p))
+	}
+	total, skipped := 0, 0
+	if req.SkipTotal {
+		total = -1
+	}
+	for {
+		// smallest current id across iterators
+		var minID DocID
+		found := false
+		for i := range iters {
+			it := &iters[i]
+			if it.ok && (!found || it.cur < minID) {
+				minID, found = it.cur, true
+			}
+		}
+		if !found {
+			break
+		}
+		for i := range iters {
+			it := &iters[i]
+			for it.ok && it.cur == minID {
+				it.advance()
+			}
+		}
+		if ix.isDeletedOrExpiredLocked(minID) {
+			continue
+		}
+		if !req.SkipTotal {
+			total++
+		}
+		if minID <= req.AfterDocID {
+			continue
+		}
+		if skipped < req.Offset {
+			skipped++
+			continue
+		}
+		if len(dst) < req.Limit {
+			h := Hit{ID: ix.externalID(minID), DocID: minID, Score: 1}
+			if req.WithDocs {
+				h.Doc = ix.projectLocked(minID, req.Projection)
+			}
+			dst = append(dst, h)
+		}
+		if req.SkipTotal && len(dst) >= req.Limit {
+			break
+		}
+	}
+	ix.mu.RUnlock()
+	return Result{Total: total, Hits: dst, Took: ix.elapsed(start)}, dst
+}
+
+func wordParallelOK(posts, nchecks []resolvedTermPosting, driver int) bool {
+	for i := range posts {
+		if i != driver && posts[i].one != 0 {
+			return false
+		}
+		if i != driver && posts[i].bm != nil && !posts[i].bm.isDense() {
+			return false
+		}
+	}
+	for i := range nchecks {
+		if nchecks[i].one != 0 {
+			return false
+		}
+		if nchecks[i].bm != nil && !nchecks[i].bm.isDense() {
+			return false
+		}
+	}
+	return true
 }

@@ -1,4 +1,4 @@
-package pkg
+package lookupx
 
 import (
 	"context"
@@ -20,7 +20,7 @@ func TestSQLSourceTimeWithoutLayoutAcceptsRFC3339(t *testing.T) {
 		t.Fatal(err)
 	}
 	src := SQLSource{
-		DB: db, Query: "SELECT id, effective_date FROM charge_master", IDColumn: "id",
+		DB: db, Query: "SELECT id, effective_date FROM catalog", IDColumn: "id",
 		Columns: []SQLColumn{{Column: "effective_date", Field: ix.FieldID("effective_date"), Kind: ValueTimeUnix}},
 	}
 	if _, err := ix.IndexFrom(context.Background(), src, BulkOptions{}); err != nil {
@@ -34,10 +34,10 @@ func TestSQLSourceTimeWithoutLayoutAcceptsRFC3339(t *testing.T) {
 
 func TestTextAndStoredAliasesSurvivePersistentRoundTrip(t *testing.T) {
 	cfg := Config{DisableSource: true, Schema: Schema{Fields: map[string]FieldOptions{
-		"description":   {Kind: FieldText, Indexed: true, Stored: true, Lowercase: true, IndexAlias: "fulltext"},
-		"fulltext":      {Kind: FieldText, Indexed: true, Stored: true, Lowercase: true},
-		"work_item":     {Kind: FieldKeyword, Stored: true, StoredOnly: true, StoredAlias: "work_item_uid"},
-		"work_item_uid": {Kind: FieldKeyword, Indexed: true, Stored: true, Lookup: true},
+		"description": {Kind: FieldText, Indexed: true, Stored: true, Lowercase: true, IndexAlias: "fulltext"},
+		"fulltext":    {Kind: FieldText, Indexed: true, Stored: true, Lowercase: true},
+		"owner":       {Kind: FieldKeyword, Stored: true, StoredOnly: true, StoredAlias: "owner_id"},
+		"owner_id":    {Kind: FieldKeyword, Indexed: true, Stored: true, Lookup: true},
 	}}}
 	ix, err := New(cfg)
 	if err != nil {
@@ -46,8 +46,8 @@ func TestTextAndStoredAliasesSurvivePersistentRoundTrip(t *testing.T) {
 	rec := SourceRecord{ID: "1", Seq: 1}
 	rec.AddText(ix.FieldID("description"), "Office Visit", true)
 	rec.AddText(ix.FieldID("fulltext"), "Office Visit", true)
-	rec.AddKeyword(ix.FieldID("work_item"), "42", false)
-	rec.AddKeyword(ix.FieldID("work_item_uid"), "42", true)
+	rec.AddKeyword(ix.FieldID("owner"), "42", false)
+	rec.AddKeyword(ix.FieldID("owner_id"), "42", true)
 	if _, err := ix.IndexFrom(context.Background(), SliceSource{Records: []SourceRecord{rec}}, BulkOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +84,7 @@ func TestTextAndStoredAliasesSurvivePersistentRoundTrip(t *testing.T) {
 		t.Fatalf("restored text suffix query count=%d", got)
 	}
 	doc, ok := loaded.Get("1")
-	if !ok || doc["description"] != "Office Visit" || doc["fulltext"] != "Office Visit" || doc["work_item"] != "42" || doc["work_item_uid"] != "42" {
+	if !ok || doc["description"] != "Office Visit" || doc["fulltext"] != "Office Visit" || doc["owner"] != "42" || doc["owner_id"] != "42" {
 		t.Fatalf("stored aliases were not restored: ok=%v doc=%#v", ok, doc)
 	}
 }

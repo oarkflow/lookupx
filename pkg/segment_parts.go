@@ -1,6 +1,7 @@
-package pkg
+package lookupx
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,7 +11,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 )
 
@@ -18,7 +18,16 @@ import (
 // returns a mutable heap copy for callers that need updates; the partition query
 // path maps posting and column arrays directly from immutable generation files.
 // Legacy gob/gzip snapshots remain readable.
-type FileMMapSegmentStore struct{ Root string }
+// FileMMapSegmentStore persists generations under Root. With
+// Compressed set, segment.dat holds the checksummed compressed codec
+// segment (LXCS, ~9% of mapped size on the bench corpus) instead of
+// the uncompressed mmap format; loading and partition serving detect
+// the magic and decode to heap (losing mmap zero-copy — the explicit
+// storage-vs-RAM trade-off).
+type FileMMapSegmentStore struct {
+	Root       string
+	Compressed bool
+}
 
 func (s FileMMapSegmentStore) dir(indexID string) string {
 	return filepath.Join(s.Root, cleanIndexID(indexID))
@@ -31,30 +40,63 @@ func (s FileMMapSegmentStore) SaveIndex(ctx context.Context, indexID string, ix 
 	if ix == nil {
 		return PersistentManifest{}, errors.New("nil index")
 	}
-	base := s.dir(indexID)
-	if err := os.MkdirAll(base, 0755); err != nil {
+	if err := ctx.Err(); err != nil {
 		return PersistentManifest{}, err
 	}
-	gen := uint64(time.Now().UnixNano())
-	genName := fmt.Sprintf("generation-%020d", gen)
-	genDir := filepath.Join(base, genName)
-	if err := os.MkdirAll(genDir, 0755); err != nil {
-		return PersistentManifest{}, err
-	}
-	payload := filepath.Join(genDir, "segment.dat")
-	f, err := os.Create(payload + ".tmp")
+	base, err := storeIndexDir(s.Root, indexID)
 	if err != nil {
 		return PersistentManifest{}, err
 	}
+	if err := mkdirAllPrivate(base); err != nil {
+		return PersistentManifest{}, err
+	}
+	unlock := lockSave(base)
+	defer unlock()
+	dirLock, err := LockDataDir(base)
+	if err != nil {
+		return PersistentManifest{}, err
+	}
+	defer dirLock.Close()
+	gen, genDir, err := createGenerationDir(base)
+	if err != nil {
+		return PersistentManifest{}, err
+	}
+	genName := filepath.Base(genDir)
+	cleanup := func(err error) (PersistentManifest, error) {
+		_ = safeRemoveAllContained(base, genDir)
+		return PersistentManifest{}, err
+	}
+	payload := filepath.Join(genDir, "segment.dat")
+	f, err := os.CreateTemp(genDir, ".segment-*.tmp")
+	if err != nil {
+		return cleanup(err)
+	}
+	tmpPath := f.Name()
+	_ = f.Chmod(0o600)
 	digest := sha256.New()
-	// The preview, pruning metadata and payload must describe the same rows.
 	var summary *PartitionSummary
 	var stats Stats
+	var walSeq uint64
+	var schemaHash string
 	err = func() error {
+		if s.Compressed {
+			// Encode outside the index lock (dump copy only inside).
+			data, err := ix.EncodeCompressedSegment()
+			if err != nil {
+				return err
+			}
+			if _, err := io.MultiWriter(f, digest).Write(data); err != nil {
+				return err
+			}
+		}
 		ix.mu.RLock()
 		defer ix.mu.RUnlock()
-		if err := ix.encodeMappedLocked(io.MultiWriter(f, digest)); err != nil {
-			return err
+		walSeq = ix.walSeq
+		schemaHash = SchemaHash(ix.cfg.Schema)
+		if !s.Compressed {
+			if err := ix.encodeMappedLocked(io.MultiWriter(f, digest)); err != nil {
+				return err
+			}
 		}
 		if err := ix.writePartitionPreviewLocked(filepath.Join(genDir, "browse.gob"), gen); err != nil {
 			return err
@@ -70,70 +112,98 @@ func (s FileMMapSegmentStore) SaveIndex(ctx context.Context, indexID string, ix 
 		err = closeErr
 	}
 	if err != nil {
-		return PersistentManifest{}, err
+		_ = os.Remove(tmpPath)
+		return cleanup(err)
 	}
-	if err = os.Rename(payload+".tmp", payload); err != nil {
-		return PersistentManifest{}, err
+	if err = renameReplace(tmpPath, payload); err != nil {
+		_ = os.Remove(tmpPath)
+		return cleanup(err)
 	}
 	checksum := hex.EncodeToString(digest.Sum(nil))
 	genMan := IndexGeneration{IndexID: cleanIndexID(indexID), Generation: gen, CreatedAt: time.Now().UTC(), Docs: uint64(stats.Docs), LiveDocs: uint64(stats.LiveDocs), DeletedDocs: uint64(stats.DeletedDocs), Layout: LayoutMMapParts, Path: genDir, Checksum: checksum, Frozen: ix.IsFrozen()}
 	gb, _ := json.MarshalIndent(genMan, "", "  ")
-	if err := writeSyncedFile(filepath.Join(genDir, "generation.json"), gb, 0644); err != nil {
-		return PersistentManifest{}, err
+	if err := writeSyncedFile(filepath.Join(genDir, "generation.json"), gb, 0o600); err != nil {
+		return cleanup(err)
 	}
-	man := PersistentManifest{Checksum: checksum, IndexID: cleanIndexID(indexID), Generation: gen, CreatedAt: genMan.CreatedAt, Docs: uint64(stats.LiveDocs), Path: genDir, Frozen: genMan.Frozen, Format: string(LayoutMMapParts)}
+	files := map[string]string{"segment.dat": checksum, "generation.json": ""}
+	if sum, err := ChecksumFile(filepath.Join(genDir, "generation.json")); err == nil {
+		files["generation.json"] = sum
+	}
+	if sum, err := ChecksumFile(filepath.Join(genDir, "browse.gob")); err == nil {
+		files["browse.gob"] = sum // preview is inside the checksum set
+	}
+	format := string(LayoutMMapParts)
+	if s.Compressed {
+		format = string(LayoutMMapParts) + "+lxcs"
+	}
+	man := PersistentManifest{Checksum: checksum, IndexID: cleanIndexID(indexID), Generation: gen, CreatedAt: genMan.CreatedAt, Docs: uint64(stats.LiveDocs), Path: genDir, Frozen: genMan.Frozen, Format: format, FormatVersion: 1, SchemaHash: schemaHash, WALSeq: walSeq, Files: files}
 	man.Summary = summary
 	mb, err := json.MarshalIndent(man, "", "  ")
 	if err != nil {
-		return PersistentManifest{}, err
+		return cleanup(err)
 	}
-	if err := writeSyncedFile(filepath.Join(genDir, "manifest.json"), mb, 0644); err != nil {
-		return PersistentManifest{}, err
+	if err := writeSyncedFile(filepath.Join(genDir, "manifest.json"), mb, 0o600); err != nil {
+		return cleanup(err)
 	}
-	// Persist the completed generation directory before publishing its pointer.
-	// A crash must leave the previous CURRENT usable, never a half-written one.
 	if err := syncDir(genDir); err != nil {
-		return PersistentManifest{}, err
+		return cleanup(err)
 	}
 	if err := syncDir(base); err != nil {
-		return PersistentManifest{}, err
+		return cleanup(err)
 	}
 	if err := ctx.Err(); err != nil {
-		return PersistentManifest{}, err
-	}
-	if err := verifyPayload(man); err != nil {
-		return PersistentManifest{}, err
+		return cleanup(err)
 	}
 	if err := replaceCurrentPointer(base, genName); err != nil {
-		return PersistentManifest{}, err
+		return cleanup(err)
 	}
-	return man, syncDir(base)
+	if err := syncDir(base); err != nil {
+		return man, err
+	}
+	ix.MarkSnapshotSeq(walSeq)
+	return man, nil
 }
 
 func writeSyncedFile(path string, data []byte, mode os.FileMode) error {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
+	if mode == 0o644 {
+		mode = 0o600 // stored documents/manifests are private by default
+	}
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".write-*.tmp")
 	if err != nil {
 		return err
 	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
 		return err
 	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
 		return err
 	}
-	return f.Close()
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return renameReplace(tmpPath, path)
 }
 
 func replaceCurrentPointer(base, generation string) error {
+	if err := validateGenerationName(generation); err != nil {
+		return err
+	}
 	tmp, err := os.CreateTemp(base, ".CURRENT-*.tmp")
 	if err != nil {
 		return err
 	}
 	tmpPath := tmp.Name()
 	defer os.Remove(tmpPath)
-	if err := tmp.Chmod(0644); err != nil {
+	if err := tmp.Chmod(0o600); err != nil {
 		_ = tmp.Close()
 		return err
 	}
@@ -148,47 +218,51 @@ func replaceCurrentPointer(base, generation string) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, filepath.Join(base, "CURRENT")); err != nil {
-		return err
-	}
-	return nil
+	return renameReplace(tmpPath, filepath.Join(base, "CURRENT"))
 }
 
 func (s FileMMapSegmentStore) LoadIndex(ctx context.Context, indexID string, cfg Config) (*Index, PersistentManifest, error) {
-	base := s.dir(indexID)
-	cur, err := os.ReadFile(filepath.Join(base, "CURRENT"))
+	if err := ctx.Err(); err != nil {
+		return nil, PersistentManifest{}, err
+	}
+	base, err := storeIndexDir(s.Root, indexID)
 	if err != nil {
 		return nil, PersistentManifest{}, err
 	}
-	genDir := filepath.Join(base, strings.TrimSpace(string(cur)))
-	mb, err := os.ReadFile(filepath.Join(genDir, "manifest.json"))
+	genDir, err := currentGenerationDir(base)
 	if err != nil {
 		return nil, PersistentManifest{}, err
 	}
-	var man PersistentManifest
-	if err = json.Unmarshal(mb, &man); err != nil {
+	man, err := loadManifestFile(genDir)
+	if err != nil {
 		return nil, man, err
 	}
-	man.Path = genDir
+	if man.IndexID != "" && man.IndexID != cleanIndexID(indexID) {
+		return nil, man, fmt.Errorf("%w: manifest index %q != requested %q", ErrCorrupt, man.IndexID, cleanIndexID(indexID))
+	}
 	if err = verifyPayload(man); err != nil {
 		return nil, man, err
 	}
-	f, err := os.Open(filepath.Join(genDir, "segment.dat"))
+	data, err := readFileBounded(filepath.Join(genDir, payloadFileName(man.Format)), MaxSegmentFileBytes)
 	if err != nil {
 		return nil, man, err
 	}
-	defer f.Close()
 	var dump persistentDump
-	magic := make([]byte, len(mappedMagic))
-	_, _ = f.ReadAt(magic, 0)
-	if isMappedMagic(string(magic)) {
-		var data []byte
-		data, err = io.ReadAll(f)
+	switch {
+	case len(data) >= 4 && string(data[:4]) == compressedSegmentMagic:
+		var payload []byte
+		payload, err = decodeEnvelope(data, compressedSegmentMagic)
 		if err == nil {
-			err = decodeMapped(data, &dump, false)
+			var d *persistentDump
+			d, err = decodeDumpCodec(payload)
+			if err == nil && d != nil {
+				dump = *d
+			}
 		}
-	} else {
-		err = decodePersistent(f, &dump)
+	case len(data) >= len(mappedMagic) && isMappedMagic(string(data[:len(mappedMagic)])):
+		err = decodeMapped(data, &dump, false)
+	default:
+		err = decodePersistent(bytes.NewReader(data), &dump)
 	}
 	if err != nil {
 		return nil, man, err
@@ -201,73 +275,95 @@ func (s FileMMapSegmentStore) LoadIndex(ctx context.Context, indexID string, cfg
 	if err != nil {
 		return nil, man, err
 	}
-	if err = ix.restorePersistentDump(&dump); err != nil {
+	if err = restoreValidatedDump(ix, &dump); err != nil {
 		_ = ix.Close()
 		return nil, man, err
+	}
+	if man.WALSeq > 0 {
+		ix.mu.Lock()
+		if man.WALSeq > ix.walSeq {
+			ix.walSeq = man.WALSeq
+		}
+		ix.mu.Unlock()
+		ix.MarkSnapshotSeq(man.WALSeq)
 	}
 	return ix, man, nil
 }
 
 func (s FileMMapSegmentStore) ListGenerations(ctx context.Context, indexID string) ([]PersistentManifest, error) {
-	base := s.dir(indexID)
-	ents, err := os.ReadDir(base)
+	base, err := storeIndexDir(s.Root, indexID)
 	if err != nil {
 		return nil, err
 	}
-	out := []PersistentManifest{}
-	for _, e := range ents {
-		if !e.IsDir() || !strings.HasPrefix(e.Name(), "generation-") {
-			continue
-		}
-		b, err := os.ReadFile(filepath.Join(base, e.Name(), "manifest.json"))
-		if err != nil {
-			continue
-		}
-		var m PersistentManifest
-		if json.Unmarshal(b, &m) == nil {
-			out = append(out, m)
-		}
-	}
-	return out, nil
+	return listGenerationsIn(base)
 }
 
-// Pre-checksum generations are still readable. Their optional generation
-// metadata is consulted when a catalog predates the checksum field.
+// payloadDigest returns the expected payload checksum. Legacy manifests
+// kept it in generation.json; that fallback remains, but a generation with
+// no checksum anywhere is refused unless AllowLegacyUnchecksummed is set.
 func payloadDigest(man PersistentManifest) (string, error) {
-	if man.Checksum != "" || man.Format != string(LayoutMMapParts) {
+	if man.Checksum != "" {
 		return man.Checksum, nil
 	}
-	b, err := os.ReadFile(filepath.Join(man.Path, "generation.json"))
-	if errors.Is(err, os.ErrNotExist) {
+	if man.Format == string(LayoutMMapParts) && man.Path != "" {
+		b, err := readFileBounded(filepath.Join(man.Path, "generation.json"), 16<<20)
+		if err == nil {
+			var generation IndexGeneration
+			if err := json.Unmarshal(b, &generation); err != nil {
+				return "", fmt.Errorf("%w: generation metadata: %v", ErrCorrupt, err)
+			}
+			if generation.Generation != man.Generation || generation.IndexID != man.IndexID {
+				return "", fmt.Errorf("%w: generation metadata mismatch", ErrCorrupt)
+			}
+			if generation.Checksum != "" {
+				return generation.Checksum, nil
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+	}
+	if AllowLegacyUnchecksummed.Load() {
 		return "", nil
 	}
-	if err != nil {
-		return "", err
-	}
-	var generation IndexGeneration
-	if err = json.Unmarshal(b, &generation); err != nil {
-		return "", err
-	}
-	if generation.Generation != man.Generation || generation.IndexID != man.IndexID {
-		return "", errors.New("generation metadata mismatch")
-	}
-	return generation.Checksum, nil
+	return "", fmt.Errorf("%w: generation %d of %q has no checksum (set AllowLegacyUnchecksummed only for migration)", ErrLegacyFormat, man.Generation, man.IndexID)
 }
+
+// verifyPayload checks the payload checksum and, when present, every
+// per-file checksum in man.Files (including browse.gob preview).
 func verifyPayload(man PersistentManifest) error {
 	expected, err := payloadDigest(man)
-	if err != nil || expected == "" {
-		return err
-	}
-	name := "index.gob"
-	if man.Format == string(LayoutMMapParts) {
-		name = "segment.dat"
-	}
-	actual, err := ChecksumFile(filepath.Join(man.Path, name))
 	if err != nil {
 		return err
 	}
-	if actual != expected {
-		return fmt.Errorf("index %s generation %d checksum mismatch", man.IndexID, man.Generation)
+	if man.Path == "" {
+		return fmt.Errorf("%w: manifest path empty", ErrCorrupt)
+	}
+	if expected != "" {
+		actual, err := ChecksumFile(filepath.Join(man.Path, payloadFileName(man.Format)))
+		if err != nil {
+			return err
+		}
+		if actual != expected {
+			return fmt.Errorf("%w: index %s generation %d checksum mismatch", ErrCorrupt, man.IndexID, man.Generation)
+		}
+	}
+	for name, want := range man.Files {
+		if want == "" || name == "manifest.json" || name == "generation.json" || name == payloadFileName(man.Format) {
+			continue // payload already verified via Checksum/payloadDigest
+		}
+		if filepath.Base(name) != name {
+			return fmt.Errorf("%w: manifest file entry %q", ErrPathEscape, name)
+		}
+		actual, err := ChecksumFile(filepath.Join(man.Path, name))
+		if err != nil {
+			if name == "browse.gob" && errors.Is(err, os.ErrNotExist) {
+				continue // preview is optional; absence falls back to partition open
+			}
+			return err
+		}
+		if actual != want {
+			return fmt.Errorf("%w: index %s generation %d file %s checksum mismatch", ErrCorrupt, man.IndexID, man.Generation, name)
+		}
 	}
 	return nil
 }

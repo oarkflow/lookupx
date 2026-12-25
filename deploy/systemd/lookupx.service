@@ -1,0 +1,32 @@
+[Unit]
+Description=LookupX search server
+Documentation=https://github.com/oarkflow/lookupx
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=lookupx
+Group=lookupx
+WorkingDirectory=/opt/lookupx
+EnvironmentFile=/opt/lookupx/.env
+ExecStart=/opt/lookupx/lookupx serve -addr 127.0.0.1:8089 -config /opt/lookupx/config/lookupx.bcl -data /var/lib/lookupx/indexes -web /opt/lookupx/web
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+
+# Hardening. The config directory stays writable so the admin console can
+# save BCL/SQL edits; remove it from ReadWritePaths to make config immutable.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/lookupx /opt/lookupx/config
+CapabilityBoundingSet=
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

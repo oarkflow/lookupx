@@ -1,4 +1,4 @@
-package pkg
+package lookupx
 
 import (
 	"bufio"
@@ -14,6 +14,63 @@ import (
 )
 
 const maxIndexUploadBytes = 1 << 30 // 1 GiB
+const (
+	maxUploadRows    = 5_000_000
+	maxUploadColumns = 1024
+	maxUploadCell    = 1 << 20
+)
+
+// sniffUploadFormat verifies content matches the declared format.
+func sniffUploadFormat(path, format string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	head := make([]byte, 512)
+	n, _ := f.Read(head)
+	head = head[:n]
+	trimmed := head
+	for len(trimmed) > 0 && (trimmed[0] == ' ' || trimmed[0] == '\t' || trimmed[0] == '\r' || trimmed[0] == '\n' || trimmed[0] == 0xEF || trimmed[0] == 0xBB || trimmed[0] == 0xBF) {
+		trimmed = trimmed[1:]
+	}
+	switch format {
+	case "xlsx":
+		if n < 4 || head[0] != 'P' || head[1] != 'K' || head[2] != 3 || head[3] != 4 {
+			return errors.New("uploaded file is not an XLSX (zip) workbook")
+		}
+	case "json":
+		if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') {
+			return errors.New("uploaded file does not look like JSON")
+		}
+	case "jsonl", "ndjson":
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			return errors.New("uploaded file does not look like JSON Lines")
+		}
+	case "csv", "tsv":
+		for _, b := range head {
+			if b == 0 {
+				return errors.New("uploaded file contains binary data, not delimited text")
+			}
+		}
+	}
+	return nil
+}
+
+func checkUploadRow(row []string, rowNum int) error {
+	if rowNum > maxUploadRows {
+		return fmt.Errorf("upload exceeds %d rows", maxUploadRows)
+	}
+	if len(row) > maxUploadColumns {
+		return fmt.Errorf("upload row %d exceeds %d columns", rowNum, maxUploadColumns)
+	}
+	for _, cell := range row {
+		if len(cell) > maxUploadCell {
+			return fmt.Errorf("upload row %d cell exceeds 1 MiB", rowNum)
+		}
+	}
+	return nil
+}
 
 type filePathSource func(context.Context) (Cursor, error)
 
@@ -26,6 +83,9 @@ func (source filePathSource) Open(ctx context.Context) (Cursor, error) {
 // formats use their first row as column headers; XLSX uses the selected sheet
 // or the workbook's first sheet.
 func (s *MultiServer) reloadFilePath(ctx context.Context, id, uploadPath, format, idField, sheet string, batchSize int) (BulkStats, error) {
+	if err := sniffUploadFormat(uploadPath, format); err != nil {
+		return BulkStats{}, err
+	}
 	var err error
 	var closeErr error
 	dataPath := uploadPath
@@ -156,7 +216,15 @@ func convertJSONToJSONL(inputPath string) (string, error) {
 		}
 	}
 	dec := json.NewDecoder(br)
+	records := 0
 	writeRecord := func(record map[string]any) error {
+		records++
+		if records > maxUploadRows {
+			return fmt.Errorf("upload exceeds %d records", maxUploadRows)
+		}
+		if len(record) > maxUploadColumns {
+			return fmt.Errorf("upload record exceeds %d fields", maxUploadColumns)
+		}
 		if record == nil {
 			return errors.New("JSON file must contain objects")
 		}
@@ -224,8 +292,10 @@ func convertDelimitedToCSV(inputPath string, delimiter rune) (string, error) {
 	}
 	path := out.Name()
 	writer := csv.NewWriter(out)
+	rowNum := 0
 	for {
 		row, err := reader.Read()
+		rowNum++
 		if errors.Is(err, io.EOF) {
 			break
 		}
@@ -233,6 +303,11 @@ func convertDelimitedToCSV(inputPath string, delimiter rune) (string, error) {
 			out.Close()
 			os.Remove(path)
 			return "", fmt.Errorf("read delimited file: %w", err)
+		}
+		if err := checkUploadRow(row, rowNum); err != nil {
+			out.Close()
+			os.Remove(path)
+			return "", err
 		}
 		if err := writer.Write(row); err != nil {
 			out.Close()
@@ -260,6 +335,9 @@ func convertXLSXToCSV(inputPath, sheetName string) (string, error) {
 	}
 	defer book.Close()
 
+	if len(book.GetSheetList()) > 64 {
+		return "", errors.New("XLSX workbook exceeds 64 sheets")
+	}
 	if sheetName == "" {
 		sheets := book.GetSheetList()
 		if len(sheets) == 0 {
@@ -279,12 +357,19 @@ func convertXLSXToCSV(inputPath, sheetName string) (string, error) {
 	}
 	path := out.Name()
 	writer := csv.NewWriter(out)
+	rowNum := 0
 	for rows.Next() {
+		rowNum++
 		values, err := rows.Columns()
 		if err != nil {
 			out.Close()
 			os.Remove(path)
 			return "", fmt.Errorf("read worksheet row: %w", err)
+		}
+		if err := checkUploadRow(values, rowNum); err != nil {
+			out.Close()
+			os.Remove(path)
+			return "", err
 		}
 		if err := writer.Write(values); err != nil {
 			out.Close()

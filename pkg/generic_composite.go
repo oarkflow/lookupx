@@ -1,4 +1,4 @@
-package pkg
+package lookupx
 
 import (
 	"net/url"
@@ -272,4 +272,35 @@ func GenericLookupSchema(fields map[string]FieldKind, prefixFields ...string) Sc
 		s.Fields[name] = opt
 	}
 	return s
+}
+
+// updateGenericCompositesFromDoc keeps generic composites current on the
+// Document Upsert path (previously only source ingestion updated them).
+func (ix *Index) updateGenericCompositesFromDoc(did DocID, doc Document) {
+	ex := extras(ix)
+	ex.mu.RLock()
+	comps := make([]*CompositeIndex, 0, len(ex.genericComposites))
+	for _, c := range ex.genericComposites {
+		comps = append(comps, c)
+	}
+	ex.mu.RUnlock()
+	for _, c := range comps {
+		vals := make([]string, len(c.def.Fields))
+		ok := true
+		for i, f := range c.def.Fields {
+			v, present := doc[f.Name]
+			if !present || v == nil {
+				ok = false
+				break
+			}
+			vals[i] = valueString(v)
+			if vals[i] == "" {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			c.AddValues(vals, did)
+		}
+	}
 }

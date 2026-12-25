@@ -1,4 +1,4 @@
-package pkg
+package lookupx
 
 import (
 	"fmt"
@@ -13,7 +13,7 @@ type Query interface{ eval(*Index) *Bitmap }
 type MatchAll struct{}
 
 // latestPerGroupQuery keeps the newest document within each group after all
-// supplied lookup filters have matched. Candidate includes the DOS lower bound
+// supplied lookup filters have matched. Candidate includes the ASOF lower bound
 // and any code, tenant, or other filters from the request.
 type latestPerGroupQuery struct {
 	Candidate Query
@@ -70,7 +70,24 @@ func (MatchAll) eval(ix *Index) *Bitmap {
 
 type Term struct{ Field, Value string }
 
-func (q Term) eval(ix *Index) *Bitmap { return ix.termBitmap(q.Field, q.Value) }
+// Term on a text field runs the field analyzer at query time (stemming,
+// stopwords, synonyms); on keyword fields it is an exact normalized lookup.
+func (q Term) eval(ix *Index) *Bitmap {
+	opt, ok := ix.cfg.Schema.Fields[q.Field]
+	if ok && (opt.Kind == FieldText || opt.Indexed && opt.Kind != FieldKeyword) {
+		groups := ix.matchGroups(q.Field, q.Value)
+		if len(groups) == 0 {
+			return NewBitmap()
+		}
+		return groupsQuery(q.Field, groups, "and", 0, 0).eval(ix)
+	}
+	return ix.termBitmap(q.Field, q.Value)
+}
+
+// rawTerm looks up an already-analyzed term without further analysis.
+type rawTerm struct{ Field, Value string }
+
+func (q rawTerm) eval(ix *Index) *Bitmap { return ix.termBitmap(q.Field, q.Value) }
 
 type Terms struct {
 	Field  string
@@ -80,7 +97,7 @@ type Terms struct {
 func (q Terms) eval(ix *Index) *Bitmap {
 	r := NewBitmap()
 	for _, v := range q.Values {
-		r = r.OrInPlace(ix.termBitmap(q.Field, v))
+		r = r.OrInPlace(Term{Field: q.Field, Value: v}.eval(ix))
 	}
 	return r
 }
@@ -108,6 +125,7 @@ type GlobalTerm struct {
 	Words  []string
 	Fields []string
 	Fuzzy  bool
+	Boost  float64
 }
 
 func (ix *Index) globalTermFields(q GlobalTerm) []string {
@@ -133,37 +151,55 @@ func (q GlobalTerm) eval(ix *Index) *Bitmap {
 			if opt.Kind != FieldText && opt.Kind != FieldKeyword && opt.Kind != FieldBool {
 				continue
 			}
-			// Union borrowed postings directly while protected by the read lock.
-			ix.mu.RLock()
-			fi := ix.fields[field]
-			missingPrefix := false
-			if fi != nil {
-				t := normalizeSpecialString(field, word, opt.Lowercase)
-				if id := fi.unique[t]; id != 0 {
-					perWord.Add(id)
-				} else if id := fi.termOne[t]; id != 0 {
-					perWord.Add(id)
-				} else if posting := fi.terms[t]; posting != nil {
-					perWord = perWord.OrInPlace(posting)
-				}
-				if opt.Prefix {
-					v := normalize(word, opt.Lowercase)
-					if id := fi.prefixOne[v]; id != 0 {
-						perWord.Add(id)
-					} else if posting := fi.prefix[v]; posting != nil {
-						perWord = perWord.OrInPlace(posting)
-					} else {
-						missingPrefix = opt.Kind == FieldText && v != ""
+			// Analyze the word with this field's analyzer; each position
+			// group must match (synonym alternatives within a group).
+			var groups [][]string
+			if opt.Kind == FieldText || opt.Indexed && opt.Kind != FieldKeyword {
+				groups = positionGroups(analyzeQueryTokens(opt, word))
+			}
+			if len(groups) == 0 {
+				groups = [][]string{{normalizeStringByKind(ix.specialOf(field), word, opt.Lowercase)}}
+			}
+			fieldMatch := (*Bitmap)(nil)
+			for _, group := range groups {
+				groupMatch := NewBitmap()
+				for _, term := range group {
+					ix.mu.RLock()
+					fi := ix.fields[field]
+					missingPrefix := false
+					if fi != nil {
+						if id := fi.unique[term]; id != 0 {
+							groupMatch.Add(id)
+						} else if id := fi.termOne[term]; id != 0 {
+							groupMatch.Add(id)
+						} else if posting := fi.terms[term]; posting != nil {
+							groupMatch = groupMatch.OrInPlace(posting)
+						}
+						if opt.Prefix {
+							if id := fi.prefixOne[term]; id != 0 {
+								groupMatch.Add(id)
+							} else if posting := fi.prefix[term]; posting != nil {
+								groupMatch = groupMatch.OrInPlace(posting)
+							} else {
+								missingPrefix = opt.Kind == FieldText && term != ""
+							}
+						}
+					}
+					ix.mu.RUnlock()
+					if missingPrefix {
+						groupMatch = groupMatch.OrInPlace(ix.prefixBitmap(field, term))
+					}
+					if q.Fuzzy && opt.Fuzzy {
+						groupMatch = groupMatch.OrInPlace(ix.fuzzyBitmap(field, term, 1, 128))
 					}
 				}
+				if fieldMatch == nil {
+					fieldMatch = groupMatch
+				} else {
+					fieldMatch = fieldMatch.AndInPlace(groupMatch)
+				}
 			}
-			ix.mu.RUnlock()
-			if missingPrefix {
-				perWord = perWord.OrInPlace(ix.prefixBitmap(field, word))
-			}
-			if q.Fuzzy && opt.Fuzzy {
-				perWord = perWord.OrInPlace(ix.fuzzyBitmap(field, word, 1, 128))
-			}
+			perWord = perWord.OrInPlace(fieldMatch)
 		}
 		if result == nil {
 			result = perWord
@@ -348,7 +384,29 @@ func (q Not) eval(ix *Index) *Bitmap {
 
 type Bool struct {
 	Must, Should, Filter, MustNot []Query
-	MinShouldMatch                int
+	// MinShouldMatch is the minimum number of Should clauses that must
+	// match. Zero means Lucene semantics: 1 when there are no Must/Filter
+	// clauses, otherwise Should clauses are optional (scoring only).
+	MinShouldMatch        int
+	MinShouldMatchPercent int // e.g. 75 = at least 75% of Should clauses
+}
+
+// minShouldMatch resolves the effective minimum for this Bool.
+func (q Bool) minShouldMatch() int {
+	if q.MinShouldMatch > 0 {
+		return q.MinShouldMatch
+	}
+	if q.MinShouldMatchPercent > 0 && len(q.Should) > 0 {
+		n := (q.MinShouldMatchPercent*len(q.Should) + 99) / 100
+		if n < 1 {
+			n = 1
+		}
+		return n
+	}
+	if len(q.Must)+len(q.Filter) == 0 && len(q.Should) > 0 {
+		return 1
+	}
+	return 0
 }
 
 func (q Bool) eval(ix *Index) *Bitmap {
@@ -372,42 +430,23 @@ func (q Bool) eval(ix *Index) *Bitmap {
 		}
 	}
 	if len(q.Should) > 0 {
-		if q.MinShouldMatch <= 1 {
+		if msm := q.minShouldMatch(); msm > 0 {
 			var s *Bitmap
-			for _, clause := range q.Should {
-				var hits *Bitmap
-				if prefix, ok := clause.(Prefix); ok && r != nil {
-					hits = prefix.evalWithin(ix, r)
-				} else {
-					hits = clause.eval(ix)
-					if r != nil {
-						hits = r.Clone().AndInPlace(hits)
+			if msm == 1 {
+				// Union directly: no counting map on the hot Match path.
+				for _, sq := range q.Should {
+					bm := sq.eval(ix)
+					if s == nil {
+						s = bm.Clone()
+					} else {
+						s = s.OrInPlace(bm)
 					}
 				}
 				if s == nil {
-					s = hits
-				} else {
-					s = s.OrInPlace(hits)
+					s = NewBitmap()
 				}
-			}
-			if s == nil {
-				s = NewBitmap()
-			}
-			if r == nil {
-				r = s
 			} else {
-				r = r.AndInPlace(s)
-			}
-		} else {
-			counts := map[DocID]int{}
-			for _, sq := range q.Should {
-				sq.eval(ix).Each(func(id DocID) bool { counts[id]++; return true })
-			}
-			s := NewBitmap()
-			for id, c := range counts {
-				if c >= q.MinShouldMatch {
-					s.Add(id)
-				}
+				s = ix.countShouldMatches(q.Should, msm)
 			}
 			if r == nil {
 				r = s
@@ -415,6 +454,7 @@ func (q Bool) eval(ix *Index) *Bitmap {
 				r = r.AndInPlace(s)
 			}
 		}
+		// msm == 0: Should clauses are optional and only affect scoring.
 	}
 	if r == nil {
 		r = MatchAll{}.eval(ix)
@@ -440,14 +480,46 @@ type SearchRequest struct {
 	Projection []string
 	Profile    bool
 	Cursor     string
-	countOnly  bool
-	signatures *partitionSignatures
-	corpus     *scoreCorpus
-	after      *partitionCursor
-	ordinal    int
+	// Explain fills Hit.Explanation with the BM25 score tree.
+	Explain bool
+	// Highlight adds escaped <mark> fragments to hits.
+	Highlight *HighlightOptions
+	// FacetOptions bounds/orders facets by field name.
+	FacetOptions map[string]FacetOptions
+	// Aggregations computes bucket/stats aggregations over all matches.
+	Aggregations []AggRequest
+	// SearchAfter is an opaque cursor from Result.NextSearchAfter.
+	SearchAfter string
+	// CollapseField keeps only the best hit per value of this field.
+	CollapseField string
+	// RescoreQuery re-scores the top RescoreWindow hits, adding its score.
+	RescoreQuery  Query
+	RescoreWindow int
+	// PostFilter filters hits AFTER facets/aggregations are computed
+	// over the Query match set (Elasticsearch post_filter).
+	PostFilter Query
+	// Aggregations2 are extended aggregations (percentiles,
+	// significant_terms, filter, global, sub-aggregations). Flattened
+	// results land in Result.Aggregations; use SearchExtended for the
+	// structured AggResult2 map.
+	Aggregations2 []AggRequest2
+	// PointInTime is a PIT handle id from OpenPointInTime; the search
+	// runs against the frozen snapshot view.
+	PointInTime string
+	countOnly   bool
+	signatures  *partitionSignatures
+	corpus      *scoreCorpus
+	after       *partitionCursor
+	ordinal     int
 }
 
-func Simple(field, expr string) Query {
+// Simple parses a simple query string. Plain terms are OR by default
+// (Lucene/Elasticsearch behaviour); +term is required, -term excluded,
+// term* prefix, *term suffix, term~n fuzzy.
+func Simple(field, expr string) Query { return SimpleWithOperator(field, expr, "or") }
+
+// SimpleWithOperator is Simple with an explicit default operator ("or"/"and").
+func SimpleWithOperator(field, expr, operator string) Query {
 	parts := strings.Fields(expr)
 	if len(parts) == 0 {
 		return MatchAll{}
@@ -489,8 +561,11 @@ func Simple(field, expr string) Query {
 			should = append(should, q)
 		}
 	}
-	if len(must) == 0 && len(not) == 0 && len(should) > 0 {
+	if strings.EqualFold(operator, "and") && len(must) == 0 && len(not) == 0 && len(should) > 0 {
 		return And(should)
 	}
-	return Bool{Must: must, Should: should, MustNot: not, MinShouldMatch: 1}
+	if len(must) == 0 && len(not) == 0 && len(should) == 1 {
+		return should[0]
+	}
+	return Bool{Must: must, Should: should, MustNot: not}
 }

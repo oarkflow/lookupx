@@ -1,4 +1,4 @@
-package pkg
+package lookupx
 
 import (
 	"context"
@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 	"time"
 )
 
@@ -209,8 +208,11 @@ func ValidatePartitionDataset(ctx context.Context, dataset PartitionDataset, cfg
 			if !ix.hasTTL && uint64(part.Stats.LiveDocs) != man.Docs {
 				report.add("error", "doc_count_mismatch", man.IndexID)
 			}
-			if err := ix.checkPostingsLocked(); err != nil {
-				report.add("error", "invalid_postings", man.IndexID+": "+err.Error())
+			ix.mu.RLock()
+			cerr := ix.checkPostingsLocked()
+			ix.mu.RUnlock()
+			if cerr != nil {
+				report.add("error", "invalid_postings", man.IndexID+": "+cerr.Error())
 			}
 			_ = ix.Close()
 		} else {
@@ -246,39 +248,17 @@ func RepairPersistentIndex(ctx context.Context, store PersistentStore, indexID s
 	return man, rep, err
 }
 
-// CompactPersistentGenerations removes old generations after a successful validation.
+// CompactPersistentGenerations removes old generations under a retention
+// policy. Paths are derived from the directory listing (manifest.Path is
+// never trusted for deletion), CURRENT is never removed, and dangling
+// generations are kept unless policy.DeleteDangling is set.
 func CompactPersistentGenerations(ctx context.Context, store FileSegmentStore, indexID string, policy GenerationPolicy) ([]string, error) {
-	if policy.KeepLast <= 0 {
-		policy.KeepLast = 2
-	}
-	gens, err := ListIndexGenerations(ctx, store, indexID)
-	if err != nil {
-		return nil, err
-	}
-	if len(gens) <= policy.KeepLast {
-		return nil, nil
-	}
-	curBytes, _ := os.ReadFile(filepath.Join(store.dir(indexID), "CURRENT"))
-	currentName := strings.TrimSpace(string(curBytes))
-	now := time.Now()
-	removed := []string{}
-	for i, g := range gens {
-		base := filepath.Base(g.Path)
-		if base == currentName {
-			continue
-		}
-		if i < policy.KeepLast {
-			continue
-		}
-		if policy.MaxAge > 0 && now.Sub(g.CreatedAt) < policy.MaxAge {
-			continue
-		}
-		if err := os.RemoveAll(g.Path); err != nil {
-			return removed, err
-		}
-		removed = append(removed, g.Path)
-	}
-	return removed, nil
+	return RetainGenerations(ctx, store.Root, indexID, policy)
+}
+
+// CompactPersistentGenerationsMMap is the same retention for mapped stores.
+func CompactPersistentGenerationsMMap(ctx context.Context, store FileMMapSegmentStore, indexID string, policy GenerationPolicy) ([]string, error) {
+	return RetainGenerations(ctx, store.Root, indexID, policy)
 }
 
 // ChecksumFile returns a SHA-256 checksum for validation/backup manifests.

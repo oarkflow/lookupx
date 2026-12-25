@@ -1,4 +1,4 @@
-package pkg
+package lookupx
 
 import (
 	"context"
@@ -54,11 +54,8 @@ func ParseBCLBytes(src []byte, registry *DatasourceRegistry) (*LookupXConfig, er
 		return nil, err
 	}
 	cfg.BaseDir, _ = os.Getwd()
-	// Validate that all referenced datasource types are registered.
-	for _, ds := range cfg.Datasources {
-		if !registry.Has(ds.Kind) {
-			return nil, fmt.Errorf("datasource %q: unknown type %q (available: %v)", ds.ID, ds.Kind, registry.Types())
-		}
+	if err := validateLookupXConfig(&cfg, registry); err != nil {
+		return nil, err
 	}
 	return &cfg, nil
 }
@@ -109,6 +106,9 @@ func resolveConfigSQLFile(baseDir, configuredPath string) (string, error) {
 func BuildFromBCLConfig(ctx context.Context, cfg *LookupXConfig, registry *DatasourceRegistry) (*MultiIndexManager, error) {
 	if registry == nil {
 		registry = GlobalRegistry
+	}
+	if err := validateLookupXConfig(cfg, registry); err != nil {
+		return nil, err
 	}
 
 	// Build a lookup map for datasources.
@@ -163,10 +163,15 @@ func BuildFromBCLConfig(ctx context.Context, cfg *LookupXConfig, registry *Datas
 			if err != nil {
 				return nil, fmt.Errorf("index %q create datasource: %w", idx.ID, err)
 			}
+			// Fail startup on unknown target fields, not first reload.
+			if err := resolveDSFieldIDs(ds, mi.Index); err != nil {
+				return nil, fmt.Errorf("index %q: %w", idx.ID, err)
+			}
 			mi.Source = func(d Datasource) SourceFactory {
 				return func(ix *Index) (Source, error) {
-					// Resolve field IDs using the index's compiled schema.
-					resolveDSFieldIDs(d, ix)
+					if err := resolveDSFieldIDs(d, ix); err != nil {
+						return nil, err
+					}
 					return d, nil
 				}
 			}(ds)
@@ -175,23 +180,78 @@ func BuildFromBCLConfig(ctx context.Context, cfg *LookupXConfig, registry *Datas
 	return mgr, nil
 }
 
-// resolveDSFieldIDs updates the Field values in SQLColumn/CSVBinding/JSONBinding
-// slices using the index's field resolver. This is called after the index schema
-// is compiled so FieldID values are available.
-func resolveDSFieldIDs(ds Datasource, ix *Index) {
-	resolver := func(name string) FieldID {
-		return ix.FieldID(name)
+// resolveDSFieldIDs binds every datasource column to a schema field for
+// every datasource kind. Unknown target fields are a hard error (previously
+// csv/jsonl/http columns silently landed in field 0).
+func resolveDSFieldIDs(ds Datasource, ix *Index) error {
+	resolver := func(name string) FieldID { return ix.FieldID(name) }
+	resolve := func(target string) (FieldID, error) {
+		fid := ix.FieldID(target)
+		if fid == InvalidFieldID {
+			return fid, fmt.Errorf("datasource %s: unknown target field %q", ds.ID(), target)
+		}
+		return fid, nil
 	}
 	switch d := ds.(type) {
 	case *SQLTableDatasource:
 		d.src.ColumnBindings = ResolveSQLColumns(d.src.ColumnBindings, resolver)
+		return checkSQLColumns(ds, d.src.ColumnBindings)
 	case *SQLViewDatasource:
 		d.src.Columns = ResolveSQLColumns(d.src.Columns, resolver)
+		return checkSQLColumns(ds, d.src.Columns)
 	case *SQLQueryDatasource:
 		d.src.Columns = ResolveSQLColumns(d.src.Columns, resolver)
+		return checkSQLColumns(ds, d.src.Columns)
 	case *SQLFileDatasource:
 		d.columns = ResolveSQLColumns(d.columns, resolver)
+		return checkSQLColumns(ds, d.columns)
+	case *CSVFileDatasource:
+		for i := range d.bindings {
+			target := d.bindings[i].Column
+			if i < len(d.targetFields) && d.targetFields[i] != "" {
+				target = d.targetFields[i]
+			}
+			fid, err := resolve(target)
+			if err != nil {
+				return err
+			}
+			d.bindings[i].Field = fid
+		}
+	case *JSONLFileDatasource:
+		for i := range d.bindings {
+			target := d.bindings[i].FieldName
+			if i < len(d.targetFields) && d.targetFields[i] != "" {
+				target = d.targetFields[i]
+			}
+			fid, err := resolve(target)
+			if err != nil {
+				return err
+			}
+			d.bindings[i].Field = fid
+		}
+	case *HTTPDatasource:
+		for i := range d.bindings {
+			target := d.bindings[i].TargetField
+			if target == "" {
+				target = d.bindings[i].JSONField
+			}
+			fid, err := resolve(target)
+			if err != nil {
+				return err
+			}
+			d.bindings[i].Field = fid
+		}
 	}
+	return nil
+}
+
+func checkSQLColumns(ds Datasource, cols []SQLColumn) error {
+	for _, col := range cols {
+		if col.Field == InvalidFieldID {
+			return fmt.Errorf("datasource %s: unknown target field %q", ds.ID(), col.FieldName)
+		}
+	}
+	return nil
 }
 
 // unmarshalBCL calls bcl.Unmarshal. This is the single import point for the
@@ -200,16 +260,31 @@ func unmarshalBCL(src []byte, v any) error {
 	return unmarshalBCLRaw(src, v)
 }
 
-// ReloadBCL re-reads a BCL config file and performs an atomic swap of all
-// index datasources in the manager. Indexes not present in the new config
-// are left untouched.
+// ReloadBCL re-reads a BCL config file, builds a fresh manager, and
+// atomically swaps it into mgr. Indexes absent from the new config are
+// removed; replaced/removed indexes are closed after the swap; aliases are
+// cleared. On any error the live manager is untouched.
 func ReloadBCL(ctx context.Context, mgr *MultiIndexManager, path string, registry *DatasourceRegistry) error {
 	cfg, err := LoadBCLConfig(path, registry)
 	if err != nil {
 		return err
 	}
-	_, err = BuildFromBCLConfig(ctx, cfg, registry)
-	return err
+	fresh, err := BuildFromBCLConfig(ctx, cfg, registry)
+	if err != nil {
+		return err
+	}
+	mgr.mu.Lock()
+	old := mgr.indexes
+	mgr.indexes = fresh.indexes
+	mgr.aliases = map[string]string{}
+	mgr.closed = map[string]bool{}
+	mgr.mu.Unlock()
+	for _, mi := range old {
+		if mi.Index != nil {
+			_ = mi.Index.Close()
+		}
+	}
+	return nil
 }
 
 // ---------------------------------------------------------------------------

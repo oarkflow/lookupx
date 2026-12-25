@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lookupx-client"
+version = "0.1.0"
+description = "Python client for the LookupX search server"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+keywords = ["search", "fulltext", "lookupx"]
+
+[tool.setuptools]
+packages = ["lookupx_client"]

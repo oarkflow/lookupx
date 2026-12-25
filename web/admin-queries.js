@@ -166,7 +166,7 @@
     } catch (error) { notify(error.message, true); }
   };
   $('#new-sql').onclick = async () => {
-    let name = window.prompt('SQL filename (for example queries/cpt.sql):');
+    let name = window.prompt('SQL filename (for example queries/catalog.sql):');
     if (!name) return;
     if (!name.toLowerCase().endsWith('.sql')) name += '.sql';
     const path = name.includes('/') ? name : [currentDir, name].filter(Boolean).join('/');

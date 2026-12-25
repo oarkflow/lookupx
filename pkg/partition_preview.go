@@ -1,4 +1,4 @@
-package pkg
+package lookupx
 
 import (
 	"bytes"
@@ -62,7 +62,7 @@ func (ix *Index) writePartitionPreviewLocked(path string, generation uint64) err
 	if b.Len() > partitionPreviewMaxBytes {
 		return nil
 	}
-	return writeSyncedFile(path, b.Bytes(), 0644)
+	return writeSyncedFile(path, b.Bytes(), 0o600)
 }
 
 type cachedPreview struct {
@@ -80,6 +80,17 @@ var servingPreviews = struct {
 
 func loadPartitionPreview(man PersistentManifest) (partitionPreview, bool) {
 	path := filepath.Join(man.Path, "browse.gob")
+	// Preview is inside the checksum set: serve it only when its recorded
+	// checksum matches (or legacy opt-in). Unchecksummed previews fall back
+	// to opening the partition instead of serving unverified rows.
+	if want, ok := man.Files["browse.gob"]; ok && want != "" {
+		got, err := ChecksumFile(path)
+		if err != nil || got != want {
+			return partitionPreview{}, false
+		}
+	} else if len(man.Files) > 0 && !AllowLegacyUnchecksummed.Load() {
+		return partitionPreview{}, false
+	}
 	c := &servingPreviews
 	c.Lock()
 	defer c.Unlock()

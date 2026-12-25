@@ -1,4 +1,4 @@
-package pkg
+package lookupx
 
 import (
 	"context"
@@ -206,7 +206,7 @@ func TestMultiServerSearchSupportsCursorPagination(t *testing.T) {
 	if status != http.StatusOK || second.Total != -1 || len(second.Hits) != 2 || second.Hits[0].DocID != 3 || second.Hits[1].DocID != 4 {
 		t.Fatalf("second page status=%d result=%+v", status, second)
 	}
-	status, _ = search(`{"type":"all","limit":2,"after_doc_id":2,"sort":[{"field":"event_dos"}]}`)
+	status, _ = search(`{"type":"all","limit":2,"after_doc_id":2,"sort":[{"field":"event_date"}]}`)
 	if status != http.StatusBadRequest {
 		t.Fatalf("cursor with sort status=%d, want 400", status)
 	}
@@ -214,35 +214,35 @@ func TestMultiServerSearchSupportsCursorPagination(t *testing.T) {
 
 func TestReloadWithConfigReplacesOldDatasourceSchema(t *testing.T) {
 	mgr := NewMultiIndexManager()
-	if _, err := mgr.Register(IndexDefinition{ID: "cpt", Config: Config{Schema: TupleLookupSchema()}}); err != nil {
+	if _, err := mgr.Register(IndexDefinition{ID: "catalog", Config: Config{Schema: TupleLookupSchema()}}); err != nil {
 		t.Fatal(err)
 	}
 	cfg := Config{Schema: Schema{Fields: map[string]FieldOptions{
 		"ld":             {Kind: FieldText, Indexed: true, Stored: true},
-		"cpt_code":       {Kind: FieldKeyword, Indexed: true, Stored: true, Lookup: true},
+		"product_code":   {Kind: FieldKeyword, Indexed: true, Stored: true, Lookup: true},
 		"effective_date": {Kind: FieldTime, Indexed: true, Stored: true},
 	}}}
-	_, err := mgr.ReloadWithConfig(context.Background(), "cpt", cfg, func(ix *Index) (Source, error) {
+	_, err := mgr.ReloadWithConfig(context.Background(), "catalog", cfg, func(ix *Index) (Source, error) {
 		r := SourceRecord{ID: "943843", Seq: 1}
 		r.AddText(ix.FieldID("ld"), "Office visit", false)
-		r.AddKeyword(ix.FieldID("cpt_code"), "99213", false)
+		r.AddKeyword(ix.FieldID("product_code"), "99213", false)
 		r.AddUnixTime(ix.FieldID("effective_date"), 1514764800)
 		return SliceSource{Records: []SourceRecord{r}}, nil
 	}, BulkOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	ix, _ := mgr.Get("cpt")
+	ix, _ := mgr.Get("catalog")
 	fields := ix.SchemaFields()
 	if _, old := fields["term"]; old {
 		t.Fatalf("old tuple schema survived datasource reload: %#v", fields)
 	}
-	for _, name := range []string{"ld", "cpt_code", "effective_date"} {
+	for _, name := range []string{"ld", "product_code", "effective_date"} {
 		if _, ok := fields[name]; !ok {
 			t.Fatalf("missing datasource field %q: %#v", name, fields)
 		}
 	}
-	_, hits := ix.SearchInto(SearchRequest{Query: Term{Field: "cpt_code", Value: "99213"}, Limit: 1, WithDocs: true}, nil)
+	_, hits := ix.SearchInto(SearchRequest{Query: Term{Field: "product_code", Value: "99213"}, Limit: 1, WithDocs: true}, nil)
 	if len(hits) != 1 || hits[0].Doc["ld"] != "Office visit" {
 		t.Fatalf("unexpected datasource result: %#v", hits)
 	}
@@ -251,9 +251,9 @@ func TestReloadWithConfigReplacesOldDatasourceSchema(t *testing.T) {
 func TestLookupFiltersDatasourceTextAndNumericFields(t *testing.T) {
 	mgr := NewMultiIndexManager()
 	ix, err := New(Config{Schema: Schema{Fields: map[string]FieldOptions{
-		"ld":        {Kind: FieldText, Indexed: true, Stored: true, Lowercase: true, Prefix: true, Suffix: true, Ngram: true, Fuzzy: true, MinGram: 3, MaxGram: 3},
-		"work_item": {Kind: FieldInt, Indexed: true, Stored: true, Sortable: true},
-		"cpt_code":  {Kind: FieldKeyword, Indexed: true, Stored: true, Lookup: true, Lowercase: true},
+		"ld":           {Kind: FieldText, Indexed: true, Stored: true, Lowercase: true, Prefix: true, Suffix: true, Ngram: true, Fuzzy: true, MinGram: 3, MaxGram: 3},
+		"owner":        {Kind: FieldInt, Indexed: true, Stored: true, Sortable: true},
+		"product_code": {Kind: FieldKeyword, Indexed: true, Stored: true, Lookup: true, Lowercase: true},
 	}}})
 	if err != nil {
 		t.Fatal(err)
@@ -261,21 +261,21 @@ func TestLookupFiltersDatasourceTextAndNumericFields(t *testing.T) {
 	records := []SourceRecord{
 		{ID: "943846", Seq: 1, Values: []SourceValue{
 			{Field: ix.FieldID("ld"), Kind: ValueText, String: "943846"},
-			{Field: ix.FieldID("work_item"), Kind: ValueNumber, Number: 37},
-			{Field: ix.FieldID("cpt_code"), Kind: ValueKeyword, String: "99213"},
+			{Field: ix.FieldID("owner"), Kind: ValueNumber, Number: 37},
+			{Field: ix.FieldID("product_code"), Kind: ValueKeyword, String: "99213"},
 		}},
 		{ID: "other", Seq: 2, Values: []SourceValue{
 			{Field: ix.FieldID("ld"), Kind: ValueText, String: "different record"},
-			{Field: ix.FieldID("work_item"), Kind: ValueNumber, Number: 99},
+			{Field: ix.FieldID("owner"), Kind: ValueNumber, Number: 99},
 		}},
 		{ID: "zero", Seq: 3, Values: []SourceValue{
-			{Field: ix.FieldID("work_item"), Kind: ValueNumber, Number: 0},
+			{Field: ix.FieldID("owner"), Kind: ValueNumber, Number: 0},
 		}},
 	}
 	if _, err := ix.IndexFrom(context.Background(), SliceSource{Records: records}, BulkOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := mgr.AddIndex("cpt", ix); err != nil {
+	if err := mgr.AddIndex("catalog", ix); err != nil {
 		t.Fatal(err)
 	}
 	server := &MultiServer{Manager: mgr}
@@ -283,8 +283,8 @@ func TestLookupFiltersDatasourceTextAndNumericFields(t *testing.T) {
 	// serialized to JSON (responses identify records by doc_id instead), so
 	// identity is checked through the stored "ld" field, which this fixture
 	// deliberately set equal to the external record id.
-	for _, filter := range []string{"ld=943846", "work_item=37", "ld=943846&work_item=37"} {
-		req := httptest.NewRequest(http.MethodGet, "/v1/indexes/cpt/lookup?verbose=true&"+filter, nil)
+	for _, filter := range []string{"ld=943846", "owner=37", "ld=943846&owner=37"} {
+		req := httptest.NewRequest(http.MethodGet, "/v1/indexes/catalog/lookup?verbose=true&"+filter, nil)
 		res := httptest.NewRecorder()
 		serveFHTest(t, res, server, req)
 		if res.Code != http.StatusOK {
@@ -296,7 +296,7 @@ func TestLookupFiltersDatasourceTextAndNumericFields(t *testing.T) {
 		if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil {
 			t.Fatal(err)
 		}
-		if len(body.Hits) != 1 || body.Hits[0].Doc["ld"] != "943846" || body.Hits[0].Doc["work_item"] != float64(37) {
+		if len(body.Hits) != 1 || body.Hits[0].Doc["ld"] != "943846" || body.Hits[0].Doc["owner"] != float64(37) {
 			t.Fatalf("filter %q returned %#v", filter, body.Hits)
 		}
 	}
@@ -304,24 +304,24 @@ func TestLookupFiltersDatasourceTextAndNumericFields(t *testing.T) {
 
 func TestLookupPatternFiltersWithDisabledSourceAndExactFilter(t *testing.T) {
 	ix, err := New(Config{DisableSource: true, Schema: Schema{Fields: map[string]FieldOptions{
-		"work_item": {Kind: FieldInt, Indexed: true},
-		"cpt_code":  {Kind: FieldKeyword, Lookup: true, Lowercase: true},
+		"owner":        {Kind: FieldInt, Indexed: true},
+		"product_code": {Kind: FieldKeyword, Lookup: true, Lowercase: true},
 	}}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	records := []SourceRecord{
-		{ID: "match", Values: []SourceValue{{Field: ix.FieldID("work_item"), Kind: ValueNumber, Number: 37}, {Field: ix.FieldID("cpt_code"), Kind: ValueKeyword, String: "NAIL-REPAIR"}}},
-		{ID: "wrong-work-item", Values: []SourceValue{{Field: ix.FieldID("work_item"), Kind: ValueNumber, Number: 99}, {Field: ix.FieldID("cpt_code"), Kind: ValueKeyword, String: "NAIL-REMOVAL"}}},
+		{ID: "match", Values: []SourceValue{{Field: ix.FieldID("owner"), Kind: ValueNumber, Number: 37}, {Field: ix.FieldID("product_code"), Kind: ValueKeyword, String: "NAIL-REPAIR"}}},
+		{ID: "wrong-owner", Values: []SourceValue{{Field: ix.FieldID("owner"), Kind: ValueNumber, Number: 99}, {Field: ix.FieldID("product_code"), Kind: ValueKeyword, String: "NAIL-REMOVAL"}}},
 	}
 	if _, err := ix.IndexFrom(context.Background(), SliceSource{Records: records}, BulkOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	for _, raw := range []string{
-		"work_item=37&cpt_code__contains=nail",
-		"work_item=37&cpt_code__starts_with=nai",
-		"work_item=37&cpt_code__ends_with=repair",
-		"work_item=37&cpt_code__fuzzy=nail-repai",
+		"owner=37&product_code__contains=nail",
+		"owner=37&product_code__starts_with=nai",
+		"owner=37&product_code__ends_with=repair",
+		"owner=37&product_code__fuzzy=nail-repai",
 	} {
 		q, err := ix.CompileDatasourceLookup(raw)
 		if err != nil {
@@ -338,15 +338,15 @@ func TestLookupGlobalTermAcrossColumnsAndStructuredFilters(t *testing.T) {
 	ix, err := New(Config{DisableSource: true, Schema: Schema{Fields: map[string]FieldOptions{
 		"description": {Kind: FieldText, Indexed: true, Lowercase: true, Fuzzy: true},
 		"code":        {Kind: FieldKeyword, Lookup: true, Lowercase: true},
-		"work_item":   {Kind: FieldInt, Indexed: true},
+		"owner":       {Kind: FieldInt, Indexed: true},
 	}}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	records := []SourceRecord{
-		{ID: "a", Values: []SourceValue{{Field: ix.FieldID("description"), Kind: ValueText, String: "Repair nail bed"}, {Field: ix.FieldID("code"), Kind: ValueKeyword, String: "11760"}, {Field: ix.FieldID("work_item"), Kind: ValueNumber, Number: 37}}},
-		{ID: "b", Values: []SourceValue{{Field: ix.FieldID("description"), Kind: ValueText, String: "Repair nail bed"}, {Field: ix.FieldID("code"), Kind: ValueKeyword, String: "11760"}, {Field: ix.FieldID("work_item"), Kind: ValueNumber, Number: 99}}},
-		{ID: "c", Values: []SourceValue{{Field: ix.FieldID("description"), Kind: ValueText, String: "Office visit"}, {Field: ix.FieldID("code"), Kind: ValueKeyword, String: "NAIL-CODE"}, {Field: ix.FieldID("work_item"), Kind: ValueNumber, Number: 37}}},
+		{ID: "a", Values: []SourceValue{{Field: ix.FieldID("description"), Kind: ValueText, String: "Repair nail bed"}, {Field: ix.FieldID("code"), Kind: ValueKeyword, String: "11760"}, {Field: ix.FieldID("owner"), Kind: ValueNumber, Number: 37}}},
+		{ID: "b", Values: []SourceValue{{Field: ix.FieldID("description"), Kind: ValueText, String: "Repair nail bed"}, {Field: ix.FieldID("code"), Kind: ValueKeyword, String: "11760"}, {Field: ix.FieldID("owner"), Kind: ValueNumber, Number: 99}}},
+		{ID: "c", Values: []SourceValue{{Field: ix.FieldID("description"), Kind: ValueText, String: "Office visit"}, {Field: ix.FieldID("code"), Kind: ValueKeyword, String: "NAIL-CODE"}, {Field: ix.FieldID("owner"), Kind: ValueNumber, Number: 37}}},
 	}
 	if _, err := ix.IndexFrom(context.Background(), SliceSource{Records: records}, BulkOptions{}); err != nil {
 		t.Fatal(err)
@@ -357,7 +357,7 @@ func TestLookupGlobalTermAcrossColumnsAndStructuredFilters(t *testing.T) {
 	}{
 		{"term=nail", 2},
 		{"term=nail+repair", 2},
-		{"term=nail&work_item=37", 1},
+		{"term=nail&owner=37", 1},
 		{"term=naol&fuzzy=true", 2},
 		{"term=nail&term_field=description", 2},
 		{"term=11760&term_field=code", 2},
@@ -373,7 +373,7 @@ func TestLookupGlobalTermAcrossColumnsAndStructuredFilters(t *testing.T) {
 			t.Fatalf("term query %q returned %d hits: %#v", tc.raw, len(hits), hits)
 		}
 	}
-	for _, raw := range []string{"term=nail&term_field=work_item", "term=nail&term_field=missing", "term_field=description"} {
+	for _, raw := range []string{"term=nail&term_field=owner", "term=nail&term_field=missing", "term_field=description"} {
 		if _, err := ix.CompileDatasourceLookup(raw); err == nil {
 			t.Fatalf("expected invalid term-field query %q to fail", raw)
 		}
@@ -381,9 +381,9 @@ func TestLookupGlobalTermAcrossColumnsAndStructuredFilters(t *testing.T) {
 }
 
 func TestConfiguredLookupRulesMapGenericParametersToFilters(t *testing.T) {
-	ix, err := New(Config{DisableSource: true, LookupRules: []LookupRule{{Parameter: "DOS", Field: "effective_date", Operator: "gte"}}, Schema: Schema{Fields: map[string]FieldOptions{
-		"work_item_uid":  {Kind: FieldKeyword, Indexed: true, Lookup: true},
-		"charge_type":    {Kind: FieldKeyword, Indexed: true, Lookup: true},
+	ix, err := New(Config{DisableSource: true, LookupRules: []LookupRule{{Parameter: "ASOF", Field: "effective_date", Operator: "gte"}}, Schema: Schema{Fields: map[string]FieldOptions{
+		"owner_id":       {Kind: FieldKeyword, Indexed: true, Lookup: true},
+		"price_type":     {Kind: FieldKeyword, Indexed: true, Lookup: true},
 		"effective_date": {Kind: FieldTime, Indexed: true, Lookup: true},
 	}}})
 	if err != nil {
@@ -397,14 +397,14 @@ func TestConfiguredLookupRulesMapGenericParametersToFilters(t *testing.T) {
 		return parsed
 	}
 	records := []SourceRecord{
-		{ID: "old", Values: []SourceValue{{Field: ix.FieldID("work_item_uid"), Kind: ValueKeyword, String: "114"}, {Field: ix.FieldID("charge_type"), Kind: ValueKeyword, String: "ED_PROFEE"}, {Field: ix.FieldID("effective_date"), Kind: ValueTimeUnix, Number: float64(date("2015-06-23"))}}},
-		{ID: "new", Values: []SourceValue{{Field: ix.FieldID("work_item_uid"), Kind: ValueKeyword, String: "114"}, {Field: ix.FieldID("charge_type"), Kind: ValueKeyword, String: "ED_PROFEE"}, {Field: ix.FieldID("effective_date"), Kind: ValueTimeUnix, Number: float64(date("2017-01-01"))}}},
-		{ID: "wrong-item", Values: []SourceValue{{Field: ix.FieldID("work_item_uid"), Kind: ValueKeyword, String: "999"}, {Field: ix.FieldID("charge_type"), Kind: ValueKeyword, String: "ED_PROFEE"}, {Field: ix.FieldID("effective_date"), Kind: ValueTimeUnix, Number: float64(date("2018-01-01"))}}},
+		{ID: "old", Values: []SourceValue{{Field: ix.FieldID("owner_id"), Kind: ValueKeyword, String: "114"}, {Field: ix.FieldID("price_type"), Kind: ValueKeyword, String: "ED_PROFEE"}, {Field: ix.FieldID("effective_date"), Kind: ValueTimeUnix, Number: float64(date("2015-06-23"))}}},
+		{ID: "new", Values: []SourceValue{{Field: ix.FieldID("owner_id"), Kind: ValueKeyword, String: "114"}, {Field: ix.FieldID("price_type"), Kind: ValueKeyword, String: "ED_PROFEE"}, {Field: ix.FieldID("effective_date"), Kind: ValueTimeUnix, Number: float64(date("2017-01-01"))}}},
+		{ID: "wrong-item", Values: []SourceValue{{Field: ix.FieldID("owner_id"), Kind: ValueKeyword, String: "999"}, {Field: ix.FieldID("price_type"), Kind: ValueKeyword, String: "ED_PROFEE"}, {Field: ix.FieldID("effective_date"), Kind: ValueTimeUnix, Number: float64(date("2018-01-01"))}}},
 	}
 	if _, err := ix.IndexFrom(context.Background(), SliceSource{Records: records}, BulkOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	q, err := ix.CompileDatasourceLookup("work_item_uid=114&charge_type=ED_PROFEE&DOS=2016-01-01")
+	q, err := ix.CompileDatasourceLookup("owner_id=114&price_type=ED_PROFEE&ASOF=2016-01-01")
 	if err != nil {
 		t.Fatal(err)
 	}

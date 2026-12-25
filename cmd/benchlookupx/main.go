@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -21,16 +22,16 @@ type row struct {
 	Fields map[string]string `json:"fields"`
 }
 type query struct {
-	Type       string            `json:"type"`
-	Name       string            `json:"name"`
-	Fields     map[string]string `json:"fields"`
-	Field      string            `json:"field,omitempty"`
-	Value      string            `json:"value,omitempty"`
-	GTE        string            `json:"gte,omitempty"`
-	LTE        string            `json:"lte,omitempty"`
-	Offset     int               `json:"offset,omitempty"`
-	Limit      int               `json:"limit"`
-	WorkItemID string            `json:"work_item_id,omitempty"`
+	Type    string            `json:"type"`
+	Name    string            `json:"name"`
+	Fields  map[string]string `json:"fields"`
+	Field   string            `json:"field,omitempty"`
+	Value   string            `json:"value,omitempty"`
+	GTE     string            `json:"gte,omitempty"`
+	LTE     string            `json:"lte,omitempty"`
+	Offset  int               `json:"offset,omitempty"`
+	Limit   int               `json:"limit"`
+	OwnerID string            `json:"owner_id,omitempty"`
 }
 type result struct {
 	Engine          string    `json:"engine"`
@@ -47,6 +48,9 @@ type result struct {
 type qresult struct {
 	Name     string   `json:"name"`
 	AvgNanos int64    `json:"avg_nanos"`
+	P50Nanos int64    `json:"p50_nanos"`
+	P95Nanos int64    `json:"p95_nanos"`
+	P99Nanos int64    `json:"p99_nanos"`
 	Hits     int      `json:"hits"`
 	TopIDs   []string `json:"top_ids,omitempty"`
 	Loops    int      `json:"loops"`
@@ -67,20 +71,16 @@ func main() {
 	schemaFields := map[string]lookup.FieldOptions{}
 	for _, f := range fields {
 		switch f {
-		case "event_dos":
-			schemaFields[f] = lookup.FieldOptions{Kind: lookup.FieldTime, Sortable: true}
-		case "work_item_id":
-			schemaFields[f] = lookup.FieldOptions{Kind: lookup.FieldInt, Sortable: true}
-		case "charge_amount":
-			schemaFields[f] = lookup.FieldOptions{Kind: lookup.FieldFloat, Sortable: true}
-		case "client_proc_desc":
-			schemaFields[f] = lookup.FieldOptions{Kind: lookup.FieldText, Indexed: true, Lowercase: true, Phrase: true}
-		default:
-			opt := lookup.FieldOptions{Kind: lookup.FieldKeyword, Lookup: true, Prefix: true, Lowercase: true}
-			if f == "cpt_code" {
-				opt.Ngram = true
-			}
-			schemaFields[f] = opt
+		case "title", "body", "description":
+			schemaFields[f] = lookup.FieldOptions{Kind: lookup.FieldText, Indexed: true, Stored: false, Lowercase: true, Phrase: true, TermSearch: true}
+		case "price", "price_amount":
+			schemaFields[f] = lookup.FieldOptions{Kind: lookup.FieldFloat, Indexed: true, Sortable: true}
+		case "event_date", "published_at":
+			schemaFields[f] = lookup.FieldOptions{Kind: lookup.FieldTime, Indexed: true, Sortable: true}
+		case "owner_id":
+			schemaFields[f] = lookup.FieldOptions{Kind: lookup.FieldInt, Indexed: true, Sortable: true}
+		default: // sku, category, other keywords
+			schemaFields[f] = lookup.FieldOptions{Kind: lookup.FieldKeyword, Indexed: true, Lookup: true, Prefix: true, Lowercase: true, TermSearch: true}
 		}
 	}
 	schemaFields["__composite"] = lookup.FieldOptions{Kind: lookup.FieldKeyword, Lookup: true, Lowercase: true}
@@ -159,14 +159,9 @@ func main() {
 		case "phrase":
 			query = lookup.Phrase{Field: field, Value: q.Value}
 		case "text":
-			// Match the OR semantics used by Lucene's SHOULD clauses and
-			// Elasticsearch's match query with operator=or.
-			terms := strings.Fields(strings.ToLower(q.Value))
-			should := make([]lookup.Query, 0, len(terms))
-			for _, term := range terms {
-				should = append(should, lookup.Term{Field: field, Value: term})
-			}
-			query = lookup.Bool{Should: should, MinShouldMatch: 1}
+			// Ranked BM25 OR, matching Lucene SHOULD-of-TermQueries scored
+			// and Elasticsearch match operator=or.
+			query = lookup.Match{Field: field, Text: q.Value}
 		case "range":
 			query = lookup.Range{Field: field, GTE: q.GTE, LTE: q.LTE}
 		default:
@@ -176,8 +171,8 @@ func main() {
 			}
 			query = lookup.Term{Field: "__composite", Value: strings.Join(vals, "\x1f")}
 		}
-		if q.WorkItemID != "" {
-			query = lookup.Bool{Must: []lookup.Query{query}, Filter: []lookup.Query{lookup.Term{Field: "work_item_id", Value: q.WorkItemID}}}
+		if q.OwnerID != "" {
+			query = lookup.Bool{Must: []lookup.Query{query}, Filter: []lookup.Query{lookup.Term{Field: "owner_id", Value: q.OwnerID}}}
 		}
 		offset := 0
 		if q.Type == "page" {
@@ -186,17 +181,31 @@ func main() {
 		for i := 0; i < warmupLoops; i++ {
 			_, dst = ix.SearchInto(lookup.SearchRequest{Query: query, Limit: q.Limit, Offset: offset}, dst[:0])
 		}
-		start := time.Now()
+		durs := make([]int64, *loops)
 		hits := 0
 		for i := 0; i < *loops; i++ {
+			t0 := time.Now()
 			_, dst = ix.SearchInto(lookup.SearchRequest{Query: query, Limit: q.Limit, Offset: offset}, dst[:0])
+			durs[i] = time.Since(t0).Nanoseconds()
 			hits = len(dst)
+		}
+		sort.Slice(durs, func(a, b int) bool { return durs[a] < durs[b] })
+		var sum int64
+		for _, d := range durs {
+			sum += d
+		}
+		pct := func(p float64) int64 {
+			if len(durs) == 0 {
+				return 0
+			}
+			i := int(p * float64(len(durs)-1))
+			return durs[i]
 		}
 		ids := make([]string, len(dst))
 		for i := range dst {
 			ids[i] = dst[i].ID
 		}
-		qr = append(qr, qresult{Name: q.Name, AvgNanos: time.Since(start).Nanoseconds() / int64(*loops), Hits: hits, TopIDs: ids, Loops: *loops})
+		qr = append(qr, qresult{Name: q.Name, AvgNanos: sum / int64(max(*loops, 1)), P50Nanos: pct(0.50), P95Nanos: pct(0.95), P99Nanos: pct(0.99), Hits: hits, TopIDs: ids, Loops: *loops})
 	}
 	var heapDelta uint64
 	if mem.HeapAlloc > before.HeapAlloc {
@@ -265,21 +274,21 @@ func (s *jsonlSource) Next(ctx context.Context, dst *lookup.SourceRecord) bool {
 	for i, f := range s.fields {
 		values[i] = strings.ToLower(rw.Fields[f])
 		switch f {
-		case "event_dos":
+		case "event_date", "published_at":
 			parsed, err := time.Parse("2006-01-02", values[i])
 			if err != nil {
 				s.err = err
 				return false
 			}
 			dst.AddUnixTime(s.fieldIDs[i], parsed.Unix())
-		case "work_item_id", "charge_amount":
+		case "owner_id", "price", "price_amount":
 			n, err := strconv.ParseFloat(values[i], 64)
 			if err != nil {
 				s.err = err
 				return false
 			}
 			dst.AddNumber(s.fieldIDs[i], n)
-		case "client_proc_desc":
+		case "title", "body", "description":
 			dst.AddText(s.fieldIDs[i], values[i], true)
 		default:
 			dst.AddKeyword(s.fieldIDs[i], values[i], true)

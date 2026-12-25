@@ -4,10 +4,10 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>LookupX — Search Console</title>
-  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="vendor/tailwind/tailwind-play.js"></script>
   <link rel="stylesheet" href="styles.css?v=15" />
-  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.css" />
-  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/theme/material-darker.min.css" />
+  <link rel="stylesheet" href="vendor/codemirror/codemirror.min.css" />
+  <link rel="stylesheet" href="vendor/codemirror/material-darker.min.css" />
   <style>
     .CodeMirror { min-height: 180px; border: 1px solid #334155; border-radius: 8px; font: 13px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; }
     .editor-label { display:block; margin: 12px 0 6px; color:#94a3b8; font-size:12px; font-weight:600; }
@@ -43,6 +43,8 @@
       <p>Create the first administrator account.</p>
       <label for="auth-username">Username</label>
       <input id="auth-username" name="username" autocomplete="username" required />
+      <label id="auth-setup-token-label" for="auth-setup-token">One-time setup token (from server log)</label>
+      <input id="auth-setup-token" name="setup_token" autocomplete="one-time-code" />
       <label for="auth-password">Password</label>
       <input id="auth-password" name="password" type="password" autocomplete="new-password" minlength="12" required />
       <button type="submit">Create admin account</button>
@@ -93,9 +95,9 @@
     </main>
   </div>
 
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.js"></script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/addon/mode/simple.min.js"></script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/sql/sql.min.js"></script>
+  <script src="vendor/codemirror/codemirror.min.js"></script>
+  <script src="vendor/codemirror/simple.min.js"></script>
+  <script src="vendor/codemirror/sql.min.js"></script>
   <script src="app.js?v=27"></script>
 </body>
 </html>

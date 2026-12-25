@@ -1,4 +1,4 @@
-package pkg
+package lookupx
 
 import (
 	"context"
@@ -69,12 +69,11 @@ type partitionPlan struct {
 }
 
 func (p partitionPlan) visit(man PersistentManifest, fn func(*Index)) error {
-	select {
-	case partitionSearchSlots <- struct{}{}:
-	case <-p.ctx.Done():
-		return p.ctx.Err()
+	releaseSlot, err := acquirePartitionSlot(p.ctx)
+	if err != nil {
+		return err
 	}
-	defer func() { <-partitionSearchSlots }()
+	defer releaseSlot()
 	ix, release, err := servingPartitions.acquireTracked(p.ctx, p.store, man, p.cfg, p.sig, p.trace)
 	if err != nil {
 		return err
@@ -432,10 +431,11 @@ func (c *scoreCorpus) observe(ix *Index, q GlobalTerm) {
 			}
 		}
 		for _, word := range q.Words {
-			t := normalizeSpecialString(field, word, ix.cfg.Schema.Fields[field].Lowercase)
-			add(t)
-			if q.Fuzzy && t != "" {
-				fi.eachFuzzy(t, 1, 128, add)
+			for _, t := range analyzedTermsForField(ix.cfg.Schema.Fields[field], word) {
+				add(t)
+				if q.Fuzzy && t != "" {
+					fi.eachFuzzy(t, 1, 128, add)
+				}
 			}
 		}
 	}

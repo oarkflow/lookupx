@@ -1,6 +1,6 @@
 //go:build linux
 
-package pkg
+package lookupx
 
 import "syscall"
 

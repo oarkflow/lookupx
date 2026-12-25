@@ -1,10 +1,11 @@
-package pkg
+package lookupx
 
 import (
 	"container/list"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -166,7 +167,7 @@ func (c *partitionCache) release(item *partitionCacheEntry) {
 	c.evictLocked(0)
 }
 func legacyPartitionWeight(man PersistentManifest) int64 {
-	for _, name := range []string{"segment.dat", "index.gob"} {
+	for _, name := range []string{"segment.dat", "index.gob"} { // codec payload keeps index.gob name
 		if st, err := os.Stat(filepath.Join(man.Path, name)); err == nil {
 			return st.Size()*16 + 1<<20
 		}
@@ -197,7 +198,31 @@ func openServingPartition(ctx context.Context, store PersistentStore, man Persis
 	if err == nil && expected != "" {
 		sum := sha256.Sum256(data)
 		if stringHex(sum[:]) != expected {
-			err = fmt.Errorf("partition %s checksum mismatch", man.IndexID)
+			err = fmt.Errorf("%w: partition %s checksum mismatch", ErrCorrupt, man.IndexID)
+		}
+	}
+	if err == nil {
+		// Per-file checksums (incl. browse.gob preview) when recorded.
+		for name, want := range man.Files {
+			if want == "" || name == "segment.dat" || name == "index.gob" || name == "manifest.json" || name == "generation.json" {
+				continue
+			}
+			if filepath.Base(name) != name {
+				err = fmt.Errorf("%w: manifest file entry %q", ErrPathEscape, name)
+				break
+			}
+			got, cerr := ChecksumFile(filepath.Join(man.Path, name))
+			if cerr != nil {
+				if name == "browse.gob" && errors.Is(cerr, os.ErrNotExist) {
+					continue
+				}
+				err = cerr
+				break
+			}
+			if got != want {
+				err = fmt.Errorf("%w: partition %s file %s checksum mismatch", ErrCorrupt, man.IndexID, name)
+				break
+			}
 		}
 	}
 	if err != nil {
@@ -258,6 +283,7 @@ func openServingPartition(ctx context.Context, store PersistentStore, man Persis
 		ix.strings[name] = nil
 	}
 	ix.mappedRelease = release
+	ix.SetReadOnly(true) // mapped serving partitions reject mutations
 	// File-backed pages are reclaimable by the OS. Charge retained Go metadata
 	// rather than the virtual mapping size: charging the whole file makes a
 	// small cache thrash even when all dictionary tables fit comfortably.
@@ -374,4 +400,26 @@ func partitionConfigSignature(cfg Config) [32]byte {
 	cfg.MaxRequestBytes = 0
 	raw, _ := json.Marshal(cfg)
 	return sha256.Sum256(raw)
+}
+
+// PartitionCacheStats reports retained bytes, entries, active leases and
+// hit/miss counts for observability and heap accounting.
+type PartitionCacheStats struct {
+	Bytes    int64
+	MaxBytes int64
+	Entries  int
+	Leases   int
+	Hits     uint64
+	Misses   uint64
+}
+
+func PartitionCacheStatsSnapshot() PartitionCacheStats {
+	c := &servingPartitions
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	st := PartitionCacheStats{Bytes: c.bytes, MaxBytes: c.maxBytes, Entries: len(c.entries), Hits: c.hits.Load(), Misses: c.misses.Load()}
+	for _, item := range c.entries {
+		st.Leases += item.refs
+	}
+	return st
 }

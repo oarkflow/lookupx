@@ -1,6 +1,12 @@
-package pkg
+package lookupx
 
-import "strings"
+import (
+	"fmt"
+	"net"
+	"net/url"
+	"strconv"
+	"strings"
+)
 
 // ---------------------------------------------------------------------------
 // BCL Configuration Types
@@ -62,6 +68,9 @@ type DatasourceDef struct {
 	Where          string            `bcl:"where"    json:"where,omitempty"`
 	PageSize       int               `bcl:"page_size" json:"page_size,omitempty"`
 	PageParam      string            `bcl:"page_param" json:"page_param,omitempty"`
+	SizeParam      string            `bcl:"size_param" json:"size_param,omitempty"`
+	OffsetParam    string            `bcl:"offset_param" json:"offset_param,omitempty"`
+	OffsetBase     int               `bcl:"offset_base" json:"offset_base,omitempty"`
 	LimitParam     int               `bcl:"limit_param" json:"limit_param,omitempty"`
 	TimeoutSeconds int               `bcl:"timeout_seconds" json:"timeout_seconds,omitempty"`
 	Headers        map[string]string `bcl:"headers"  json:"headers,omitempty"`
@@ -183,6 +192,10 @@ func (idx IndexDef) ToConfig() Config {
 				kind = FieldInt
 			} else if strings.EqualFold(field.Kind, "time") || strings.EqualFold(field.Kind, "date") || strings.EqualFold(field.Kind, "datetime") || strings.EqualFold(field.Kind, "datetimez") {
 				kind = FieldTime
+			} else if strings.EqualFold(field.Kind, "bool") || strings.EqualFold(field.Kind, "boolean") {
+				kind = FieldBool
+			} else if strings.EqualFold(field.Kind, "vector") {
+				kind = FieldVector
 			}
 			timeFormat := ""
 			if kind == FieldTime {
@@ -307,6 +320,18 @@ func (d *DatasourceDef) ToMap() map[string]any {
 	if d.PageParam != "" {
 		m["page_param"] = d.PageParam
 	}
+	if d.SizeParam != "" {
+		m["size_param"] = d.SizeParam
+	}
+	if d.OffsetParam != "" {
+		m["offset_param"] = d.OffsetParam
+	}
+	if d.OffsetBase != 0 {
+		m["offset_base"] = d.OffsetBase
+	}
+	if len(d.Params) > 0 {
+		m["params"] = d.Params
+	}
 	if d.LimitParam > 0 {
 		m["limit_param"] = d.LimitParam
 	}
@@ -352,4 +377,146 @@ func (d *DatasourceDef) ToMap() map[string]any {
 		m["columns"] = cols
 	}
 	return m
+}
+
+var knownFieldKinds = map[string]bool{
+	"": true, "keyword": true, "string": true, "text": true,
+	"number": true, "numeric": true, "float": true, "double": true,
+	"int": true, "integer": true, "long": true,
+	"time": true, "date": true, "datetime": true, "datetimez": true, "timestamp": true,
+	"bool": true, "boolean": true, "vector": true,
+}
+
+var knownLookupOperators = map[string]bool{
+	"": true, "eq": true, "equal": true, "equals": true, "ne": true, "neq": true, "not_equal": true,
+	"exists": true, "missing": true, "not_exists": true, "not_null": true, "is_not_null": true,
+	"null": true, "is_null": true, "not_zero": true, "gt": true, "gte": true, "lt": true, "lte": true,
+	"between": true, "contains": true, "not_contains": true, "starts_with": true, "ends_with": true,
+	"fuzzy": true, "in": true, "not_in": true, "latest_gte": true,
+}
+
+// validateLookupXConfig is side-effect free: unknown kinds/schemas, duplicate
+// IDs, and out-of-range values are errors instead of silent defaults.
+func validateLookupXConfig(cfg *LookupXConfig, registry *DatasourceRegistry) error {
+	if cfg == nil {
+		return fmt.Errorf("config is nil")
+	}
+	if registry == nil {
+		registry = GlobalRegistry
+	}
+	if cfg.Addr != "" {
+		host, port, err := net.SplitHostPort(cfg.Addr)
+		_ = host
+		if err != nil {
+			return fmt.Errorf("addr %q: %w", cfg.Addr, err)
+		}
+		if n, err := strconv.Atoi(port); err != nil || n < 0 || n > 65535 {
+			return fmt.Errorf("addr %q: invalid port", cfg.Addr)
+		}
+	}
+	for _, key := range cfg.APIKeys {
+		if key != "" && len(key) < 16 {
+			return fmt.Errorf("api_keys entries must be at least 16 characters")
+		}
+	}
+	dsIDs := map[string]bool{}
+	for _, ds := range cfg.Datasources {
+		if ds.ID == "" {
+			return fmt.Errorf("datasource id is required")
+		}
+		if dsIDs[ds.ID] {
+			return fmt.Errorf("duplicate datasource id %q", ds.ID)
+		}
+		dsIDs[ds.ID] = true
+		if !registry.Has(ds.Kind) {
+			return fmt.Errorf("datasource %q: unknown kind %q (available: %v)", ds.ID, ds.Kind, registry.Types())
+		}
+		if ds.PageSize < 0 || ds.PageSize > 100000 {
+			return fmt.Errorf("datasource %q: page_size out of range", ds.ID)
+		}
+		if ds.TimeoutSeconds < 0 || ds.TimeoutSeconds > 3600 {
+			return fmt.Errorf("datasource %q: timeout_seconds out of range", ds.ID)
+		}
+		if ds.LimitParam < 0 || ds.LimitParam > 100000 {
+			return fmt.Errorf("datasource %q: limit_param out of range", ds.ID)
+		}
+		if ds.URL != "" {
+			u, err := url.Parse(ds.URL)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				return fmt.Errorf("datasource %q: url must be http(s) with a host", ds.ID)
+			}
+		}
+		if ds.Method != "" {
+			switch strings.ToUpper(ds.Method) {
+			case "GET", "POST", "HEAD":
+			default:
+				return fmt.Errorf("datasource %q: unsupported method %q", ds.ID, ds.Method)
+			}
+		}
+		if ds.Query != "" {
+			if err := validateSelectSQL(ds.Query); err != nil {
+				return fmt.Errorf("datasource %q: %w", ds.ID, err)
+			}
+		}
+		if err := validateWhereClause(ds.Where); err != nil {
+			return fmt.Errorf("datasource %q: %w", ds.ID, err)
+		}
+		for _, ident := range []string{ds.Table, ds.View, ds.IDColumn, ds.SeqColumn, ds.OrderColumn} {
+			if ident != "" {
+				if _, err := quoteSQLIdentifier(ds.Driver, ident); err != nil {
+					return fmt.Errorf("datasource %q: %w", ds.ID, err)
+				}
+			}
+		}
+		for _, col := range ds.Columns {
+			if err := validateValueKind(col.Kind); err != nil {
+				return fmt.Errorf("datasource %q column %q: %w", ds.ID, col.Column, err)
+			}
+		}
+	}
+	idxIDs := map[string]bool{}
+	for _, idx := range cfg.Indexes {
+		if !ValidIndexID(idx.ID) {
+			return fmt.Errorf("invalid index id %q", idx.ID)
+		}
+		if idxIDs[idx.ID] {
+			return fmt.Errorf("duplicate index id %q", idx.ID)
+		}
+		idxIDs[idx.ID] = true
+		switch strings.ToLower(strings.TrimSpace(idx.Schema)) {
+		case "", "record", "tuple", "lookup":
+		default:
+			if len(idx.Fields) == 0 {
+				return fmt.Errorf("index %q: unknown schema %q", idx.ID, idx.Schema)
+			}
+		}
+		if idx.InitialCapacity < 0 {
+			return fmt.Errorf("index %q: initial_capacity must be >= 0", idx.ID)
+		}
+		if idx.DatasourceID != "" && !dsIDs[idx.DatasourceID] {
+			return fmt.Errorf("index %q references unknown datasource %q", idx.ID, idx.DatasourceID)
+		}
+		if idx.Bulk.BatchSize < 0 || idx.Bulk.BatchSize > 1000000 || idx.Bulk.CheckpointEvery < 0 {
+			return fmt.Errorf("index %q: bulk sizes out of range", idx.ID)
+		}
+		fieldIDs := map[string]bool{}
+		for _, field := range idx.Fields {
+			if field.ID == "" {
+				return fmt.Errorf("index %q: schema field id is required", idx.ID)
+			}
+			if fieldIDs[field.ID] {
+				return fmt.Errorf("index %q: duplicate schema field %q", idx.ID, field.ID)
+			}
+			fieldIDs[field.ID] = true
+			if !knownFieldKinds[strings.ToLower(strings.TrimSpace(field.Kind))] {
+				return fmt.Errorf("index %q field %q: unknown kind %q", idx.ID, field.ID, field.Kind)
+			}
+		}
+		for _, rule := range idx.LookupRules {
+			if !knownLookupOperators[strings.ToLower(strings.TrimSpace(rule.Operator))] {
+				return fmt.Errorf("index %q lookup rule %q: unknown operator %q", idx.ID, rule.Parameter, rule.Operator)
+			}
+		}
+	}
+	return nil
 }
