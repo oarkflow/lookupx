@@ -137,3 +137,15 @@ mapped partitions to the codec is roadmap work.
   it emits `top_ids` and percentiles like the other runners.
 - No concurrency sweep, cold-cache mode, or relevance judgments yet.
 - `contains` excluded from defaults: wildcard vs n-gram is not fair.
+
+### Clear FullTextDao comparison
+
+The Clear adapter and current fixture results are documented in
+[`bench/results/clear-fulltext-benchmark-2026-12-25.md`](bench/results/clear-fulltext-benchmark-2026-12-25.md).
+An initial mismatch on the `offic` description prefix came from the benchmark
+loader sending a declared text field through keyword ingestion. The loader now
+uses text ingestion, and all four fixture queries return the same ordered IDs
+from both engines. LookupX was faster on these fixture queries; the earlier
+production-data exact/prefix comparison remains evidence for only those two
+specific production queries, so a broad overall winner claim still needs
+repeated full-corpus runs.

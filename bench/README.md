@@ -84,3 +84,28 @@ in [`results/lookupx-vs-elasticsearch-2026-11-16.md`](results/lookupx-vs-elastic
 ## Charge master query-type benchmark
 
 `python3 bench/cpt_charge_master.py --out /tmp/lookupx-cpt-bench` projects the synthetic 10K fixture into the shared runner format and creates a common manifest for exact, prefix, substring, phrase, full-text, numeric range, date range, and offset-page searches. The three runners accept these query types and use the same input/manifest. A three-run report, raw results, setup, and caveats are in [`results/charge-master-10k-2026-11-16`](results/charge-master-10k-2026-11-16/README.md).
+
+## Clear FullTextDao benchmark
+
+This adapter calls Clear's production `FullTextDao.searchCpt` against a
+shared fixture and reports per-query average, p50, p95, p99, hit count, and
+ordered IDs. It uses the Lucene field layout from `indexCpt`; SQL export time
+is excluded. The Clear source tree is required at `$CLEAR_FULLTEXT_DIR`.
+
+```bash
+python3 bench/scala/generate_fulltext_fixture.py --rows 10000 --out /tmp/lookupx-clear-bench
+go run ./cmd/benchlookupx \
+  -data /tmp/lookupx-clear-bench/dataset.jsonl \
+  -queries /tmp/lookupx-clear-bench/queries.jsonl \
+  -fields cpt_code,patient_status,event_dos,work_item_id,owner_id,client_proc_desc \
+  -loops 2000
+cd "$CLEAR_FULLTEXT_DIR"
+sbt -batch \
+  'set Compile / unmanagedSources += file("/absolute/path/to/lookupx/bench/scala/FullTextBench.scala")' \
+  'runMain clear.dao.FullTextBench --data /tmp/lookupx-clear-bench/dataset.jsonl --queries /tmp/lookupx-clear-bench/queries.jsonl --loops 2000'
+```
+
+The generator intentionally makes `owner_id` equal to `work_item_id` so the
+LookupX runner can apply the same work-item filter. Full results and the
+correctness gate from the 2026-12-25 fixture run are in
+[`results/clear-fulltext-benchmark-2026-12-25.md`](results/clear-fulltext-benchmark-2026-12-25.md).

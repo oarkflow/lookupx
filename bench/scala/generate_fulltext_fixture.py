@@ -27,15 +27,16 @@ def main():
                     "patient_status": f"status-{i % 3}",
                     "event_dos": f"2025-{(i % 12) + 1:02d}-01",
                     "work_item_id": str(wid),
+                    "owner_id": str(wid),
                     "client_proc_desc": desc,
                 },
             }
             stream.write(json.dumps(row, separators=(",", ":")) + "\n")
     queries = [
-        {"type": "prefix", "name": "cpt-code-exact-and-prefix", "field": "cpt_code", "value": "992013", "work_item_id": "100100", "limit": 100},
-        {"type": "prefix", "name": "cpt-code-prefix", "field": "cpt_code", "value": "992", "work_item_id": "100100", "limit": 100},
-        {"type": "prefix", "name": "description-token-prefix", "field": "client_proc_desc", "value": "establ", "work_item_id": "100100", "limit": 100},
-        {"type": "prefix", "name": "description-office-prefix", "field": "client_proc_desc", "value": "office", "work_item_id": "100100", "limit": 100},
+        {"type": "prefix", "name": "cpt-code-exact-and-prefix", "field": "cpt_code", "value": "992000", "work_item_id": "100100", "owner_id": "100100", "limit": 100},
+        {"type": "prefix", "name": "cpt-code-prefix", "field": "cpt_code", "value": "992", "work_item_id": "100100", "owner_id": "100100", "limit": 100},
+        {"type": "prefix", "name": "description-token-prefix", "field": "client_proc_desc", "value": "establ", "work_item_id": "100100", "owner_id": "100100", "limit": 100},
+        {"type": "prefix", "name": "description-office-prefix", "field": "client_proc_desc", "value": "offic", "work_item_id": "100100", "owner_id": "100100", "limit": 100},
     ]
     with (out / "queries.jsonl").open("w") as stream:
         for query in queries:

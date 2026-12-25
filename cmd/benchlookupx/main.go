@@ -71,14 +71,12 @@ func main() {
 	schemaFields := map[string]lookup.FieldOptions{}
 	for _, f := range fields {
 		switch f {
-		case "title", "body", "description":
+		case "title", "body", "description", "client_proc_desc":
 			schemaFields[f] = lookup.FieldOptions{Kind: lookup.FieldText, Indexed: true, Stored: false, Lowercase: true, Phrase: true, TermSearch: true}
 		case "price", "price_amount":
 			schemaFields[f] = lookup.FieldOptions{Kind: lookup.FieldFloat, Indexed: true, Sortable: true}
 		case "event_date", "published_at":
 			schemaFields[f] = lookup.FieldOptions{Kind: lookup.FieldTime, Indexed: true, Sortable: true}
-		case "owner_id":
-			schemaFields[f] = lookup.FieldOptions{Kind: lookup.FieldInt, Indexed: true, Sortable: true}
 		default: // sku, category, other keywords
 			schemaFields[f] = lookup.FieldOptions{Kind: lookup.FieldKeyword, Indexed: true, Lookup: true, Prefix: true, Lowercase: true, TermSearch: true}
 		}
@@ -281,14 +279,14 @@ func (s *jsonlSource) Next(ctx context.Context, dst *lookup.SourceRecord) bool {
 				return false
 			}
 			dst.AddUnixTime(s.fieldIDs[i], parsed.Unix())
-		case "owner_id", "price", "price_amount":
+		case "price", "price_amount":
 			n, err := strconv.ParseFloat(values[i], 64)
 			if err != nil {
 				s.err = err
 				return false
 			}
 			dst.AddNumber(s.fieldIDs[i], n)
-		case "title", "body", "description":
+		case "title", "body", "description", "client_proc_desc":
 			dst.AddText(s.fieldIDs[i], values[i], true)
 		default:
 			dst.AddKeyword(s.fieldIDs[i], values[i], true)
