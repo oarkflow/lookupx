@@ -113,8 +113,7 @@ func newChangeDatasource(kind string) DatasourceFactory {
 		if err != nil {
 			return nil, fmt.Errorf("%s %s: %w", kind, id, err)
 		}
-		allowPrivate := ConfigStringOr(config, "allow_private", "") == "true" ||
-			os.Getenv("LOOKUPX_ALLOW_PRIVATE_DATASOURCES") == "1"
+		allowPrivate := ConfigStringOr(config, "allow_private", "") == "true" || AllowPrivateDatasourceTargets()
 		var poller ChangePoller
 		switch kind {
 		case "cdc_sql":

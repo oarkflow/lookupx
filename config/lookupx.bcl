@@ -2,34 +2,55 @@ bcl {
   version "1.0"
 }
 
-# Generic example configuration: a products catalog and an articles index.
-# Adapt the schemas to your data. Secrets come from the environment only —
-# there is no built-in fallback credential. See ../.env.example and
-# ../docs/config.md.
-
-addr env("ADDR", "127.0.0.1:8089")
+# Clear fulltext replacement index configuration.
+# Set MYSQL_DSN to a MySQL DSN for a user that can SELECT the Clear lookup views
+# and charge-master tables. The mysql driver is registered by cmd/lookupx.
+addr env("ADDR", "0.0.0.0:8089")
 data_dir env("LOOKUPX_DATA_DIR", "./data/indexes")
 api_keys [env("LOOKUPX_API_KEY", "")]
 
-index "products" {
-  schema "record"
+# Shared MySQL connection string used by all SQL datasources below.
+const MYSQL_DSN = env("MYSQL_DSN", "service:service@tcp(127.0.0.1:3306)/cleardb?parseTime=true&loc=UTC")
 
-  schema_field "sku" {
+# Reusable base mapping shared by all code lookup datasources.
+column_set "lookup_code_columns" {
+  column "code" {
+    kind "keyword"
+    normalized true
+  }
+  column "code_no_period" {
+    kind "keyword"
+    normalized true
+  }
+  column "description" {
+    kind "text"
+    normalized true
+  }
+  column "fulltext" {
+    kind "text"
+    normalized true
+  }
+}
+
+index_defaults "record" {
+  schema "record"
+}
+
+schema_field_set "lookup_fields" {
+  schema_field "code" {
     kind "keyword"
     indexed true
     stored true
     lookup true
-    prefix true
     lowercase true
+    prefix true
     term_search true
   }
-  schema_field "title" {
-    kind "text"
+  schema_field "code_no_period" {
+    kind "keyword"
     indexed true
     stored true
     lowercase true
-    fuzzy true
-    phrase true
     prefix true
     term_search true
   }
@@ -41,85 +62,484 @@ index "products" {
     prefix true
     term_search true
   }
-  schema_field "category" {
-    kind "keyword"
+  schema_field "fulltext" {
+    kind "text"
     indexed true
     stored true
     lowercase true
-    facetable true
-    sortable true
-  }
-  schema_field "price" {
-    kind "float"
-    indexed true
-    stored true
-    sortable true
+    prefix true
+    term_search true
   }
 }
 
-index "articles" {
-  schema "record"
-
-  schema_field "title" {
-    kind "text"
+schema_field_set "lookup_fields_with_alias" {
+  schema_field "code" {
+    kind "keyword"
     indexed true
     stored true
+    lookup true
     lowercase true
-    phrase true
+    prefix true
     term_search true
   }
-  schema_field "body" {
-    kind "text"
-    indexed true
-    stored true
-    lowercase true
-    term_search true
-  }
-  schema_field "author" {
+  schema_field "code_no_period" {
     kind "keyword"
     indexed true
     stored true
     lowercase true
-    facetable true
+    prefix true
+    term_search true
   }
-  schema_field "published_at" {
+  schema_field "description" {
+    kind "text"
+    indexed true
+    stored true
+    index_alias "fulltext"
+    lowercase true
+    prefix true
+    term_search true
+  }
+  schema_field "fulltext" {
+    kind "text"
+    indexed true
+    stored true
+    lowercase true
+    prefix true
+    term_search true
+  }
+}
+
+lookup_rule_set "dos_from_date" {
+  lookup_rule "DOS" {
+    target_field "effective_date"
+    operator "latest_gte"
+    group_by "code"
+  }
+}
+
+bulk_settings "standard" {
+  batch_size 32768
+  max_batch_bytes 16777216
+  max_partition_bytes 134217728
+}
+
+bulk_settings "special" {
+  batch_size 16384
+  max_batch_bytes 16777216
+  max_partition_bytes 134217728
+}
+
+datasource "cpt" {
+  kind "sql_query"
+  &column_set.lookup_code_columns
+  driver "mysql"
+  dsn MYSQL_DSN
+  id_column "record_id"
+  query "SELECT CONCAT_WS(':', work_item, charge_type, effective_date, cpt_code, SHA2(JSON_ARRAY(work_item, charge_type, effective_date, cpt_code, end_effective_date, patient_status, ld), 256)) AS record_id, cpt_code AS code, REPLACE(LOWER(cpt_code), '.', '') AS code_no_period, ld AS description, ld AS `fulltext`, work_item AS work_item_uid, work_item, effective_date, end_effective_date, patient_status, charge_type FROM vw_cpt_master WHERE NOT (LENGTH(cpt_code) = 5 AND SUBSTRING(UPPER(cpt_code),1,1) BETWEEN 'A' AND 'Z' AND SUBSTRING(cpt_code,2,4) BETWEEN '0000' AND '9999')"
+  column "work_item" {
+    kind "keyword"
+    normalized true
+  }
+  column "work_item_uid" {
+    kind "keyword"
+    normalized true
+  }
+  column "effective_date" {
     kind "time"
-    indexed true
-    stored true
-    sortable true
+    normalized true
+  }
+  column "end_effective_date" {
+    kind "time"
+    normalized true
+  }
+  column "patient_status" {
+    kind "keyword"
+    normalized true
+  }
+  column "charge_type" {
+    kind "keyword"
+    normalized true
   }
 }
 
-# --- Optional: load products from SQL -------------------------------------
-# Uncomment, set DATABASE_URL in the environment (SELECT-only user), and
-# add `datasource "products_db"` inside the products index above.
-# For large tables add seq_column + page_size for keyset-paged,
-# resumable imports (see docs/config.md).
-#
-# datasource "products_db" {
-#   kind "sql_query"
-#   driver "postgres"
-#   dsn env("DATABASE_URL")
-#   id_column "id"
-#   query {
-#     file "queries/products.sql"
-#   }
-#   column "sku"         { field "sku"         kind "keyword" }
-#   column "title"       { field "title"       kind "text" }
-#   column "description" { field "description" kind "text" }
-#   column "category"    { field "category"    kind "keyword" }
-#   column "price"       { field "price"       kind "float" }
-# }
+# HCPCS Level II codes: vw_cpt_master has no is_cpt column in this environment, so the
+# split uses the same shape rule the rest of the system uses (one letter + four digits)
+# rather than inventing a non-existent column.
+datasource "hcpcs" {
+  kind "sql_query"
+  &column_set.lookup_code_columns
+  driver "mysql"
+  dsn MYSQL_DSN
+  id_column "record_id"
+  query "SELECT CONCAT_WS(':', work_item, charge_type, effective_date, cpt_code, SHA2(JSON_ARRAY(work_item, charge_type, effective_date, cpt_code, end_effective_date, patient_status, ld), 256)) AS record_id, cpt_code AS code, REPLACE(LOWER(cpt_code), '.', '') AS code_no_period, ld AS description, ld AS `fulltext`, work_item AS work_item_uid, work_item, effective_date, end_effective_date, patient_status, charge_type FROM vw_cpt_master WHERE LENGTH(cpt_code) = 5 AND SUBSTRING(UPPER(cpt_code),1,1) BETWEEN 'A' AND 'Z' AND SUBSTRING(cpt_code,2,4) BETWEEN '0000' AND '9999'"
+  column "work_item" {
+    kind "keyword"
+    normalized true
+  }
+  column "work_item_uid" {
+    kind "keyword"
+    normalized true
+  }
+  column "effective_date" {
+    kind "time"
+    normalized true
+  }
+  column "end_effective_date" {
+    kind "time"
+    normalized true
+  }
+  column "patient_status" {
+    kind "keyword"
+    normalized true
+  }
+  column "charge_type" {
+    kind "keyword"
+    normalized true
+  }
+}
 
-# --- Optional: load articles from a JSON Lines file ------------------------
-# Uncomment and add `datasource "articles_file"` inside the articles index.
-#
-# datasource "articles_file" {
-#   kind "jsonl"
-#   file "./data/articles.jsonl"
-#   id_field "id"
-#   column "title"        { field "title"        kind "text" }
-#   column "body"         { field "body"         kind "text" }
-#   column "author"       { field "author"       kind "keyword" }
-#   column "published_at" { field "published_at" kind "time" }
-# }
+datasource "cpt_reference" {
+  kind "sql_query"
+  &column_set.lookup_code_columns
+  driver "mysql"
+  dsn MYSQL_DSN
+  id_column "record_id"
+  query "SELECT cpt_code AS record_id, cpt_code AS code, REPLACE(LOWER(cpt_code), '.', '') AS code_no_period, ld AS description, COALESCE(fd, ld) AS `fulltext` FROM vw_cpt"
+}
+
+datasource "dx_fac1" {
+  kind "sql_query"
+  &column_set.lookup_code_columns
+  driver "mysql"
+  dsn MYSQL_DSN
+  id_column "record_id"
+  query "SELECT ICD9_CODE AS record_id, ICD9_CODE AS code, REPLACE(LOWER(ICD9_CODE), '.', '') AS code_no_period, LONG_DESCRIPTION AS description, COALESCE(FULL_DESCRIPTION, LONG_DESCRIPTION) AS `fulltext` FROM vw_icd9_fac_1"
+}
+
+datasource "dx_fac3" {
+  kind "sql_query"
+  &column_set.lookup_code_columns
+  driver "mysql"
+  dsn MYSQL_DSN
+  id_column "record_id"
+  query "SELECT ICD9_CODE AS record_id, ICD9_CODE AS code, REPLACE(LOWER(ICD9_CODE), '.', '') AS code_no_period, LONG_DESCRIPTION AS description, COALESCE(FULL_DESCRIPTION, LONG_DESCRIPTION) AS `fulltext` FROM vw_icd9_fac_3"
+}
+
+datasource "dx_icd10" {
+  kind "sql_query"
+  &column_set.lookup_code_columns
+  driver "mysql"
+  dsn MYSQL_DSN
+  id_column "record_id"
+  query "SELECT id AS record_id, code_with_period AS code, REPLACE(LOWER(code_with_period), '.', '') AS code_no_period, med_desc AS description, COALESCE(long_desc, med_desc) AS `fulltext`, header, effective_date FROM vw_icd10_cm"
+  column "header" {
+    kind "keyword"
+    normalized true
+  }
+  column "effective_date" {
+    kind "time"
+    normalized true
+  }
+}
+
+datasource "dx_icd10_pcs" {
+  kind "sql_query"
+  &column_set.lookup_code_columns
+  driver "mysql"
+  dsn MYSQL_DSN
+  id_column "record_id"
+  query "SELECT id AS record_id, code_with_period AS code, REPLACE(LOWER(code_with_period), '.', '') AS code_no_period, med_desc AS description, COALESCE(long_desc, med_desc) AS `fulltext`, effective_date FROM vw_icd10_pcs"
+  column "effective_date" {
+    kind "time"
+    normalized true
+  }
+}
+
+datasource "special_fac" {
+  kind "sql_query"
+  &column_set.lookup_code_columns
+  driver "mysql"
+  dsn MYSQL_DSN
+  id_column "record_id"
+  query "SELECT CONCAT_WS(':', cm.work_item_uid, cm.charge_type, cm.effective_date, cm.cpt_hcpcs_code) AS record_id, cm.cpt_hcpcs_code AS code, REPLACE(LOWER(cm.cpt_hcpcs_code), '.', '') AS code_no_period, cm.client_proc_desc AS description, cm.client_proc_desc AS `fulltext`, cm.work_item_uid AS work_item_uid, cm.work_item_uid AS work_item, cm.effective_date, cm.charge_type FROM tbl_charge_master cm JOIN (SELECT work_item_uid, charge_type, effective_date FROM tbl_charge_master WHERE charge_type = 'ED_FACILITY' GROUP BY work_item_uid, charge_type) latest USING (work_item_uid, charge_type, effective_date) LEFT JOIN lu_cpt ON lu_cpt.cpt_code = LEFT(cm.cpt_hcpcs_code, 5) LEFT JOIN tbl_work_item_em_level em ON em.work_item_uid = cm.work_item_uid AND em.charge_type = cm.charge_type AND em.code = cm.cpt_hcpcs_code WHERE lu_cpt.cpt_code IS NULL AND em.code IS NULL AND cm.client_internal_code <> ''"
+  column "work_item" {
+    kind "keyword"
+    normalized true
+  }
+  column "work_item_uid" {
+    kind "keyword"
+    normalized true
+  }
+  column "effective_date" {
+    kind "time"
+    normalized true
+  }
+  column "charge_type" {
+    kind "keyword"
+    normalized true
+  }
+}
+
+datasource "special_pro" {
+  kind "sql_query"
+  &column_set.lookup_code_columns
+  driver "mysql"
+  dsn MYSQL_DSN
+  id_column "record_id"
+  query "SELECT CONCAT_WS(':', cm.work_item_uid, cm.charge_type, cm.effective_date, cm.cpt_hcpcs_code) AS record_id, cm.cpt_hcpcs_code AS code, REPLACE(LOWER(cm.cpt_hcpcs_code), '.', '') AS code_no_period, cm.client_proc_desc AS description, cm.client_proc_desc AS `fulltext`, cm.work_item_uid AS work_item_uid, cm.work_item_uid AS work_item, cm.effective_date, cm.charge_type FROM tbl_charge_master cm JOIN (SELECT work_item_uid, charge_type, effective_date FROM tbl_charge_master WHERE charge_type = 'ED_PROFEE' GROUP BY work_item_uid, charge_type) latest USING (work_item_uid, charge_type, effective_date) LEFT JOIN lu_cpt ON lu_cpt.cpt_code = LEFT(cm.cpt_hcpcs_code, 5) LEFT JOIN tbl_work_item_em_level em ON em.work_item_uid = cm.work_item_uid AND em.charge_type = cm.charge_type AND em.code = cm.cpt_hcpcs_code WHERE lu_cpt.cpt_code IS NULL AND em.code IS NULL AND cm.client_internal_code <> ''"
+  column "work_item" {
+    kind "keyword"
+    normalized true
+  }
+  column "work_item_uid" {
+    kind "keyword"
+    normalized true
+  }
+  column "effective_date" {
+    kind "time"
+    normalized true
+  }
+  column "charge_type" {
+    kind "keyword"
+    normalized true
+  }
+}
+
+index "cpt" {
+  datasource "cpt"
+  &index_defaults.record
+  &schema_field_set.lookup_fields_with_alias
+  &lookup_rule_set.dos_from_date
+  initial_capacity 1000000
+  schema_field "work_item" {
+    kind "keyword"
+    indexed false
+    stored true
+    stored_only true
+    stored_alias "work_item_uid"
+  }
+  schema_field "work_item_uid" {
+    kind "keyword"
+    indexed true
+    stored true
+    lookup true
+  }
+  schema_field "effective_date" {
+    kind "date"
+    indexed true
+    stored true
+    lookup true
+  }
+  schema_field "end_effective_date" {
+    kind "date"
+    indexed true
+    stored true
+    lookup true
+  }
+  schema_field "patient_status" {
+    kind "keyword"
+    indexed true
+    stored true
+    lookup true
+  }
+  schema_field "charge_type" {
+    kind "keyword"
+    indexed true
+    stored true
+    lookup true
+  }
+  bulk {
+    &bulk_settings.standard
+    checkpoint_every 10000
+    checkpoint_path "./data/checkpoints/cpt.json"
+    resume false
+  }
+}
+
+index "hcpcs" {
+  datasource "hcpcs"
+  &index_defaults.record
+  &schema_field_set.lookup_fields_with_alias
+  &lookup_rule_set.dos_from_date
+  initial_capacity 1000000
+  schema_field "work_item" {
+    kind "keyword"
+    indexed false
+    stored true
+    stored_only true
+    stored_alias "work_item_uid"
+  }
+  schema_field "work_item_uid" {
+    kind "keyword"
+    indexed true
+    stored true
+    lookup true
+  }
+  schema_field "effective_date" {
+    kind "date"
+    indexed true
+    stored true
+    lookup true
+  }
+  schema_field "end_effective_date" {
+    kind "date"
+    indexed true
+    stored true
+    lookup true
+  }
+  schema_field "patient_status" {
+    kind "keyword"
+    indexed true
+    stored true
+    lookup true
+  }
+  schema_field "charge_type" {
+    kind "keyword"
+    indexed true
+    stored true
+    lookup true
+  }
+  bulk {
+    &bulk_settings.standard
+    checkpoint_every 10000
+    checkpoint_path "./data/checkpoints/hcpcs.json"
+    resume false
+  }
+}
+
+index "cpt-reference" {
+  datasource "cpt_reference"
+  &index_defaults.record
+  &schema_field_set.lookup_fields
+  initial_capacity 50000
+  bulk {
+    &bulk_settings.standard
+  }
+}
+
+index "dx-icd9-vol1" {
+  datasource "dx_fac1"
+  &index_defaults.record
+  &schema_field_set.lookup_fields
+  bulk {
+    &bulk_settings.standard
+  }
+}
+
+index "dx-icd9-vol3" {
+  datasource "dx_fac3"
+  &index_defaults.record
+  &schema_field_set.lookup_fields
+  bulk {
+    &bulk_settings.standard
+  }
+}
+
+index "dx-icd10-cm" {
+  datasource "dx_icd10"
+  &index_defaults.record
+  &schema_field_set.lookup_fields
+  &lookup_rule_set.dos_from_date
+  schema_field "header" {
+    kind "keyword"
+    indexed true
+    stored true
+    lookup true
+    lowercase true
+  }
+  schema_field "effective_date" {
+    kind "date"
+    indexed true
+    stored true
+    lookup true
+  }
+  bulk {
+    &bulk_settings.standard
+  }
+}
+
+index "dx-icd10-pcs" {
+  datasource "dx_icd10_pcs"
+  &index_defaults.record
+  &schema_field_set.lookup_fields
+  &lookup_rule_set.dos_from_date
+  schema_field "effective_date" {
+    kind "date"
+    indexed true
+    stored true
+    lookup true
+  }
+  bulk {
+    &bulk_settings.standard
+  }
+}
+
+index "special-fac" {
+  datasource "special_fac"
+  &index_defaults.record
+  &schema_field_set.lookup_fields_with_alias
+  &lookup_rule_set.dos_from_date
+  schema_field "work_item" {
+    kind "keyword"
+    indexed true
+    stored true
+    lookup true
+    stored_alias "work_item_uid"
+  }
+  schema_field "work_item_uid" {
+    kind "keyword"
+    indexed true
+    stored true
+    lookup true
+  }
+  schema_field "effective_date" {
+    kind "date"
+    indexed true
+    stored true
+    lookup true
+  }
+  schema_field "charge_type" {
+    kind "keyword"
+    indexed true
+    stored true
+    lookup true
+  }
+  bulk {
+    &bulk_settings.special
+  }
+}
+
+index "special-pro" {
+  datasource "special_pro"
+  &index_defaults.record
+  &schema_field_set.lookup_fields_with_alias
+  &lookup_rule_set.dos_from_date
+  schema_field "work_item" {
+    kind "keyword"
+    indexed true
+    stored true
+    lookup true
+    stored_alias "work_item_uid"
+  }
+  schema_field "work_item_uid" {
+    kind "keyword"
+    indexed true
+    stored true
+    lookup true
+  }
+  schema_field "effective_date" {
+    kind "date"
+    indexed true
+    stored true
+    lookup true
+  }
+  schema_field "charge_type" {
+    kind "keyword"
+    indexed true
+    stored true
+    lookup true
+  }
+  bulk {
+    &bulk_settings.special
+  }
+}
